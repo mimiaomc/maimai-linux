@@ -8,7 +8,7 @@ using HarmonyLib;
 using MelonLoader;
 using UnityEngine;
 
-[assembly: MelonInfo(typeof(LinuxQrFix.LinuxQrFixMod), "LinuxQrFix", "1.7.0", "maimaiLinuxProject")]
+[assembly: MelonInfo(typeof(LinuxQrFix.LinuxQrFixMod), "LinuxQrFix", "1.8.0", "maimaiLinuxProject")]
 [assembly: MelonGame("sega-interactive", "Sinmai")]
 
 namespace LinuxQrFix
@@ -46,6 +46,7 @@ namespace LinuxQrFix
         private static readonly bool[] _loggedFirstHidButton = new bool[2];
         private static byte[,] _adxInputBuf;
         private static byte[,] _adxInputBufPending;
+        private static readonly Action<ulong>[] _adxLatchUpdate = new Action<ulong>[2];
 
         private static readonly Dictionary<string, string> ConfiguredComPorts =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -68,6 +69,7 @@ namespace LinuxQrFix
                 { "LoadPartnerCloseness", new KeyValuePair<string, string>("partnerCloseness.xml", "PartnerCloseness.xml") },
                 { "LoadMapChallenges", new KeyValuePair<string, string>("Challenge", "challenge") },
                 { "LoadPhotoFrame", new KeyValuePair<string, string>("photoframe", "photoFrame") },
+                { "LoadCirclePointReward", new KeyValuePair<string, string>("CirclePointReward", "circlePointReward") },
             };
 
         public override void OnInitializeMelon()
@@ -96,7 +98,7 @@ namespace LinuxQrFix
                 // Keep 2e3c:5750 alive even if AdxHidInput mod is unavailable or disabled.
                 StartHidrawThread(0);
             }
-            LoggerInstance.Msg($"LinuxQrFix v1.7.0 initialized: {qrHooks} QR hooks, {serialHooks} serial hooks, {patched} DataManager Linux case fixes, AdxHidPlayers={activeHidCount}, Config={_configFilePath}");
+            LoggerInstance.Msg($"LinuxQrFix v1.8.0 initialized: {qrHooks} QR hooks, {serialHooks} serial hooks, {patched} DataManager Linux case fixes, AdxHidPlayers={activeHidCount}, Config={_configFilePath}");
         }
 
         private int PatchSerialHooks()
@@ -585,6 +587,10 @@ namespace LinuxQrFix
         {
             try
             {
+                var newAdxType = AccessTools.TypeByName("AquaMai.Mods.GameSystem.AdxHidInput.AdxHidInput");
+                if (newAdxType != null)
+                    return InitAdxHidBridgeV2(newAdxType);
+
                 var adxType = AccessTools.TypeByName("AquaMai.Mods.GameSystem.AdxHidInput");
                 if (adxType == null)
                     return 0;
@@ -642,7 +648,7 @@ namespace LinuxQrFix
                 }
 
                 onAfterPatch.Invoke(null, null);
-                MelonLogger.Msg($"[LinuxQrFix] Enabled AdxHidInput Linux hidraw bridge (1P={enable1P}, 2P={enable2P})");
+                MelonLogger.Msg($"[LinuxQrFix] Enabled AdxHidInput Linux hidraw bridge (legacy, 1P={enable1P}, 2P={enable2P})");
                 return started;
             }
             catch (Exception ex)
@@ -650,6 +656,81 @@ namespace LinuxQrFix
                 MelonLogger.Warning($"[LinuxQrFix] InitAdxHidBridge failed: {ex}");
                 return 0;
             }
+        }
+
+        private static int InitAdxHidBridgeV2(Type adxType)
+        {
+            var inputLatchField = AccessTools.Field(adxType, "inputLatch");
+            var keyEnabledField = AccessTools.Field(adxType, "keyEnabled");
+            var hidRunningField = AccessTools.Field(adxType, "hidThreadRunning");
+            var connectedField = AccessTools.Field(adxType, "connected");
+            var p1DisableField = AccessTools.Field(adxType, "p1DisableButtons");
+            var p2DisableField = AccessTools.Field(adxType, "p2DisableButtons");
+            var hotPlugField = AccessTools.Field(adxType, "hotPlugSupport");
+            var initKeyMaps = AccessTools.Method(adxType, "InitKeyMaps");
+            var onAfterPatch = AccessTools.Method(adxType, "OnAfterPatch");
+
+            if (inputLatchField == null || keyEnabledField == null || onAfterPatch == null)
+                return 0;
+
+            if (keyEnabledField.GetValue(null) is bool alreadyEnabled && alreadyEnabled)
+                return 0;
+
+            bool p1Disabled = p1DisableField != null && p1DisableField.GetValue(null) is bool d1 && d1;
+            bool p2Disabled = p2DisableField != null && p2DisableField.GetValue(null) is bool d2 && d2;
+            bool hotPlug = hotPlugField != null && hotPlugField.GetValue(null) is bool hp && hp;
+
+            bool enable1P = !p1Disabled && !HidExplicitlyDisabled[0] &&
+                (!string.IsNullOrEmpty(ConfiguredHidPaths[0]) || FindHidrawPath(0) != null || hotPlug);
+            bool enable2P = !p2Disabled && !HidExplicitlyDisabled[1] &&
+                (!string.IsNullOrEmpty(ConfiguredHidPaths[1]) || FindHidrawPath(1) != null);
+
+            if (!enable1P && !enable2P)
+                return 0;
+
+            var latches = inputLatchField.GetValue(null) as Array;
+            if (latches == null || latches.Length < 2)
+                return 0;
+
+            for (int p = 0; p < 2; p++)
+            {
+                object latchObj = latches.GetValue(p);
+                var updateMethod = latchObj?.GetType().GetMethod("Update", new[] { typeof(ulong) });
+                if (updateMethod == null)
+                    return 0;
+                _adxLatchUpdate[p] = (Action<ulong>)Delegate.CreateDelegate(typeof(Action<ulong>), latchObj, updateMethod);
+            }
+
+            initKeyMaps?.Invoke(null, null);
+            keyEnabledField.SetValue(null, true);
+
+            var running = hidRunningField?.GetValue(null) as bool[];
+            var connected = connectedField?.GetValue(null) as bool[];
+            int started = 0;
+
+            if (enable1P)
+            {
+                if (running != null && running.Length > 0)
+                    running[0] = true;
+                if (connected != null && connected.Length > 0)
+                    connected[0] = true;
+                StartHidrawThread(0);
+                started++;
+            }
+
+            if (enable2P)
+            {
+                if (running != null && running.Length > 1)
+                    running[1] = true;
+                if (connected != null && connected.Length > 1)
+                    connected[1] = true;
+                StartHidrawThread(1);
+                started++;
+            }
+
+            onAfterPatch.Invoke(null, null);
+            MelonLogger.Msg($"[LinuxQrFix] Enabled AdxHidInput Linux hidraw bridge (InputLatch v2, 1P={enable1P}, 2P={enable2P})");
+            return started;
         }
 
         private static string FindHidrawPath(int playerIndex)
@@ -753,7 +834,35 @@ namespace LinuxQrFix
 
         private static void FeedAdxInput(int playerIndex, byte[] buf, int n)
         {
-            if (_adxInputBuf == null || _adxInputBufPending == null || n < 13)
+            if (n < 13)
+                return;
+
+            var latchUpdate = (playerIndex >= 0 && playerIndex < _adxLatchUpdate.Length)
+                ? _adxLatchUpdate[playerIndex]
+                : null;
+
+            if (latchUpdate != null)
+            {
+                ulong mask = 0;
+                // Windows HidLibrary ReadFile prepends dummy 0x00 ReportId when descriptor omits ReportId,
+                // shifting Linux raw[0..12] -> Windows data[1..13] (buttons at bits 2..9, aux at bits 10..13).
+                for (int i = 0; i < 13 && i < n; i++)
+                {
+                    byte b = buf[i];
+                    if (b == 1)
+                        mask |= 1UL << (i + 1);
+
+                    if (!_loggedFirstHidButton[playerIndex] && i >= 1 && b != 0)
+                    {
+                        _loggedFirstHidButton[playerIndex] = true;
+                        MelonLogger.Msg($"[LinuxQrFix] First {playerIndex + 1}P HID button byte at raw[{i}]=0x{b:X2} (len={n}): {BitConverter.ToString(buf, 0, Math.Min(n, 16))}");
+                    }
+                }
+                latchUpdate(mask);
+                return;
+            }
+
+            if (_adxInputBuf == null || _adxInputBufPending == null)
                 return;
 
             // Windows HidLibrary ReadFile prepends dummy 0x00 ReportId when descriptor omits ReportId,
@@ -776,6 +885,15 @@ namespace LinuxQrFix
 
         private static void ClearAdxInputBuf(int playerIndex)
         {
+            var latchUpdate = (playerIndex >= 0 && playerIndex < _adxLatchUpdate.Length)
+                ? _adxLatchUpdate[playerIndex]
+                : null;
+            if (latchUpdate != null)
+            {
+                latchUpdate(0UL);
+                return;
+            }
+
             if (_adxInputBuf == null || _adxInputBufPending == null)
                 return;
 

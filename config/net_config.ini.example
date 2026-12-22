@@ -22,7 +22,7 @@ board_id = A63E-01E00000000
 
 # 游戏 ID 与版本号
 game_id = SDGB
-title_ver = 1.56
+title_ver = 1.60
 
 # 区域代码: 1 = Japan, 2 = China, 3 = Export
 region_code = 2

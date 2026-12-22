@@ -82,9 +82,9 @@ def transpile_dxbc_to_glsl(dxbc_bytes, sp, name_map, is_vert, shader_name=""):
     if sp and hasattr(sp, 'm_TextureParams'):
         for t in sp.m_TextureParams:
             t_name = name_map.get(t.m_NameIndex, f'_Tex{t.m_Index}')
-            code = re.sub(rf'\bSPIRV_Cross_Combinedt{t.m_Index}s[0-9]+\b', t_name, code)
+            code = re.sub(rf'\bSPIRV_Cross_Combinedt{t.m_Index}(?:s[0-9]+|SPIRV_Cross_DummySampler)\b', t_name, code)
     # Generic fallback
-    code = re.sub(r'\bSPIRV_Cross_Combinedt0s[0-9]+\b', '_MainTex', code)
+    code = re.sub(r'\bSPIRV_Cross_Combinedt0(?:s[0-9]+|SPIRV_Cross_DummySampler)\b', '_MainTex', code)
 
     # Fallback for unbound _FaceTex and _OutlineTex in TextMeshPro
     if not is_vert and ('TextMesh' in shader_name or 'Distance' in shader_name):
@@ -133,8 +133,8 @@ def transpile_dxbc_to_glsl(dxbc_bytes, sp, name_map, is_vert, shader_name=""):
     code = re.sub(r'struct\s+cb[0-9]+_struct(?:_[0-9]+)?\s*\{[^}]*\};', '', code)
     code = re.sub(r'uniform\s+cb[0-9]+_struct(?:_[0-9]+)?\s+cb[0-9]+_[0-9]+;', '', code)
 
-    # Replace cbN_N._m0 with cbN_N_m0
-    code = re.sub(r'\bcb([0-9]+)_([0-9]+)\._m0\b', r'cb\1_\2_m0', code)
+    # Replace cbN_M._m0 with cbN_N_m0 (vkd3d 1.2 emits cbN_0 while vkd3d 1.19 emits cbN_N)
+    code = re.sub(r'\bcb([0-9]+)_[0-9]+\._m0\b', r'cb\1_\1_m0', code)
 
     uniform_decls = []
     declared_uniforms = set()
@@ -151,11 +151,15 @@ def transpile_dxbc_to_glsl(dxbc_bytes, sp, name_map, is_vert, shader_name=""):
             for m in cb.m_MatrixParams:
                 m_name = name_map.get(m.m_NameIndex, f'mtx_{m.m_NameIndex}')
                 full_name = f'hlslcc_mtx{m.m_RowCount}x4{m_name}'
+                arr_sz = getattr(m, 'm_ArraySize', 0)
+                total_rows = m.m_RowCount * (arr_sz if arr_sz > 0 else 1)
                 if full_name not in declared_uniforms:
-                    uniform_decls.append(f'uniform vec4 {full_name}[{m.m_RowCount}];')
+                    uniform_decls.append(f'uniform vec4 {full_name}[{total_rows}];')
                     declared_uniforms.add(full_name)
                 start_vec = m.m_Index // 16
-                for r in range(m.m_RowCount):
+                if cb_sizes.get(cb_idx, 0) < start_vec + total_rows:
+                    cb_sizes[cb_idx] = start_vec + total_rows
+                for r in range(total_rows):
                     pack_stmts.append(f'    {cb_var}[{start_vec + r}] = {full_name}[{r}];')
 
             # Vectors and scalars
@@ -163,21 +167,41 @@ def transpile_dxbc_to_glsl(dxbc_bytes, sp, name_map, is_vert, shader_name=""):
                 v_name = name_map.get(v.m_NameIndex, f'vec_{v.m_NameIndex}')
                 dim = getattr(v, 'm_Dim', 4)
                 type_name = 'float' if dim == 1 else f'vec{dim}'
-                if v_name not in declared_uniforms:
-                    uniform_decls.append(f'uniform {type_name} {v_name};')
-                    declared_uniforms.add(v_name)
+                arr_sz = getattr(v, 'm_ArraySize', 0)
                 start_vec = v.m_Index // 16
                 comp = (v.m_Index % 16) // 4
-                if dim == 1:
-                    c_name = ['x', 'y', 'z', 'w'][comp]
-                    pack_stmts.append(f'    {cb_var}[{start_vec}].{c_name} = {v_name};')
-                elif dim == 2:
-                    swz = 'xy' if comp == 0 else 'zw'
-                    pack_stmts.append(f'    {cb_var}[{start_vec}].{swz} = {v_name};')
-                elif dim == 3:
-                    pack_stmts.append(f'    {cb_var}[{start_vec}].xyz = {v_name};')
+                if arr_sz > 0:
+                    if v_name not in declared_uniforms:
+                        uniform_decls.append(f'uniform {type_name} {v_name}[{arr_sz}];')
+                        declared_uniforms.add(v_name)
+                    if cb_sizes.get(cb_idx, 0) < start_vec + arr_sz:
+                        cb_sizes[cb_idx] = start_vec + arr_sz
+                    for ai in range(arr_sz):
+                        if dim == 1:
+                            pack_stmts.append(f'    {cb_var}[{start_vec + ai}].x = {v_name}[{ai}];')
+                        elif dim == 2:
+                            pack_stmts.append(f'    {cb_var}[{start_vec + ai}].xy = {v_name}[{ai}];')
+                        elif dim == 3:
+                            pack_stmts.append(f'    {cb_var}[{start_vec + ai}].xyz = {v_name}[{ai}];')
+                        else:
+                            pack_stmts.append(f'    {cb_var}[{start_vec + ai}] = {v_name}[{ai}];')
                 else:
-                    pack_stmts.append(f'    {cb_var}[{start_vec}] = {v_name};')
+                    if v_name not in declared_uniforms:
+                        uniform_decls.append(f'uniform {type_name} {v_name};')
+                        declared_uniforms.add(v_name)
+                    if dim == 1:
+                        c_name = ['x', 'y', 'z', 'w'][comp]
+                        pack_stmts.append(f'    {cb_var}[{start_vec}].{c_name} = {v_name};')
+                    elif dim == 2:
+                        swz = 'xy' if comp == 0 else 'zw'
+                        pack_stmts.append(f'    {cb_var}[{start_vec}].{swz} = {v_name};')
+                    elif dim == 3:
+                        pack_stmts.append(f'    {cb_var}[{start_vec}].xyz = {v_name};')
+                    else:
+                        pack_stmts.append(f'    {cb_var}[{start_vec}] = {v_name};')
+
+    # Zero-initialize local temp register declarations (older vkd3d/spirv-cross leaves `vec4 rN;` uninitialized)
+    code = re.sub(r'^([ \t]+)(vec[234]|ivec[234]|uvec[234])\s+(r[0-9]+);$', r'\1\2 \3 = \2(0);', code, flags=re.M)
 
     arr_decls = []
     for cb_num, size in cb_sizes.items():
@@ -225,16 +249,58 @@ def transpile_dxbc_to_glsl(dxbc_bytes, sp, name_map, is_vert, shader_name=""):
     decl_str = '\n'.join(uniform_decls) + '\n' + '\n'.join(arr_decls)
     return (decl_str + '\n' + code).strip()
 
-def pack_subprogram(glsl_str):
-    if not glsl_str:
-        return struct.pack('<8I', 201802150, 6, 0, 0, 0, 0, 0, 0) + struct.pack('<4I', 0, 0, 0, 0)
-    glsl_b = glsl_str.encode('utf-8')
-    code_len = len(glsl_b)
-    pad_len = (4 - (code_len % 4)) % 4
-    padded_code = glsl_b + b'\x00' * pad_len
-    header = struct.pack('<8I', 201802150, 6, 0, 0, 0, 0, 0, code_len)
-    tail = struct.pack('<4I', 0, 0, 0, 0)
-    return header + padded_code + tail
+def parse_subprogram_meta(s_data):
+    """Extract (dxbc_bytes_or_None, keywords_list, channel_mask) from a Unity 2018.4 ShaderSubProgram blob."""
+    if len(s_data) < 32:
+        return None, [], 0
+    try:
+        n_kw = struct.unpack_from('<I', s_data, 24)[0]
+        p = 28
+        kws = []
+        for _ in range(n_kw):
+            klen = struct.unpack_from('<I', s_data, p)[0]
+            p += 4
+            kws.append(s_data[p:p+klen].decode('utf-8', 'replace'))
+            p += klen + (4 - (klen % 4)) % 4
+        clen = struct.unpack_from('<I', s_data, p)[0]
+        p += 4
+        code_slice = s_data[p:p+clen]
+        p += clen + (4 - (clen % 4)) % 4
+        channel_mask = struct.unpack_from('<I', s_data, p)[0] if p + 4 <= len(s_data) else 0
+    except Exception:
+        kws = []
+        channel_mask = 0
+        code_slice = s_data
+
+    dxbc_pos = code_slice.find(b'DXBC')
+    if dxbc_pos != -1 and dxbc_pos + 28 <= len(code_slice):
+        size = struct.unpack_from('<I', code_slice, dxbc_pos + 24)[0]
+        dxbc = code_slice[dxbc_pos:dxbc_pos+size]
+    else:
+        dxbc = None
+    return dxbc, kws, channel_mask
+
+def pack_subprogram(glsl_str, keywords=(), channel_mask=0):
+    buf = bytearray(struct.pack('<7I', 201802150, 6, 0, 0, 0, 0, len(keywords)))
+    for kw in keywords:
+        kb = kw.encode('utf-8')
+        buf.extend(struct.pack('<I', len(kb)))
+        buf.extend(kb)
+        kpad = (4 - (len(kb) % 4)) % 4
+        if kpad:
+            buf.extend(b'\x00' * kpad)
+    if glsl_str:
+        glsl_b = glsl_str.encode('utf-8')
+        buf.extend(struct.pack('<I', len(glsl_b)))
+        buf.extend(glsl_b)
+        cpad = (4 - (len(glsl_b) % 4)) % 4
+        if cpad:
+            buf.extend(b'\x00' * cpad)
+    else:
+        buf.extend(struct.pack('<I', 0))
+    # Unity 2018.4 GLCore ShaderSubProgram 32-byte tail: (channelMask, bindCount=0, sourceMap=1, 0, 0, 0, 0, 0)
+    buf.extend(struct.pack('<8I', channel_mask, 0, 1, 0, 0, 0, 0, 0))
+    return bytes(buf)
 
 def patch_asset_file(fpath):
     if not os.path.exists(fpath):
@@ -270,66 +336,15 @@ def patch_asset_file(fpath):
             continue
 
         shader_name = data.m_ParsedForm.m_Name if (hasattr(data, 'm_ParsedForm') and data.m_ParsedForm) else ""
-        vert_to_frag = {}
-        vert_indices = set()
-        frag_indices = set()
-        sub_info = {}
-        if hasattr(data, 'm_ParsedForm') and data.m_ParsedForm:
-            for sub in data.m_ParsedForm.m_SubShaders:
-                for p in sub.m_Passes:
-                    name_map = dict((idx, name) for name, idx in p.m_NameIndices)
-                    v_subs = p.progVertex.m_SubPrograms if (hasattr(p, 'progVertex') and p.progVertex) else []
-                    f_subs = p.progFragment.m_SubPrograms if (hasattr(p, 'progFragment') and p.progFragment) else []
-                    for sp in v_subs:
-                        vert_indices.add(sp.m_BlobIndex)
-                        sub_info[sp.m_BlobIndex] = (name_map, sp)
-                    for sp in f_subs:
-                        frag_indices.add(sp.m_BlobIndex)
-                        sub_info[sp.m_BlobIndex] = (name_map, sp)
-                    for i, vs in enumerate(v_subs):
-                        matched = None
-                        # 1. Exact keyword match
-                        for fs in f_subs:
-                            if set(fs.m_KeywordIndices) == set(vs.m_KeywordIndices):
-                                matched = fs.m_BlobIndex
-                                break
-                        # 2. Subset keyword match
-                        if matched is None:
-                            for fs in f_subs:
-                                if set(fs.m_KeywordIndices).issubset(set(vs.m_KeywordIndices)):
-                                    matched = fs.m_BlobIndex
-                                    break
-                        # 3. Fallback to index modulo
-                        if matched is None and len(f_subs) > 0:
-                            matched = f_subs[i % len(f_subs)].m_BlobIndex
-                        vert_to_frag[vs.m_BlobIndex] = matched
-
         num_subs = struct.unpack_from('<I', decomp, 0)[0]
         dxbc_subs = []
+        sub_chmasks = []
         for s in range(num_subs):
             e_off, e_len = struct.unpack_from('<II', decomp, 4 + s * 8)
             s_data = decomp[e_off:e_off+e_len]
-            dxbc_pos = s_data.find(b'DXBC')
-            if dxbc_pos != -1:
-                size = struct.unpack_from('<I', s_data, dxbc_pos + 24)[0]
-                dxbc_subs.append(s_data[dxbc_pos:dxbc_pos+size])
-            else:
-                dxbc_subs.append(None)
-
-        # Transpile all DXBC blobs
-        glsl_cache = {}
-        for s_idx, dxbc in enumerate(dxbc_subs):
-            if dxbc is None:
-                continue
-            is_vert = (s_idx in vert_indices)
-            info = sub_info.get(s_idx)
-            if info:
-                name_map, sp = info
-            else:
-                name_map, sp = {}, None
-            glsl = transpile_dxbc_to_glsl(dxbc, sp, name_map, is_vert, shader_name)
-            if glsl:
-                glsl_cache[s_idx] = glsl
+            dxbc, _kws, chmask = parse_subprogram_meta(s_data)
+            dxbc_subs.append(dxbc)
+            sub_chmasks.append(chmask)
 
         gl_header = (
             "#version 330\n"
@@ -339,19 +354,77 @@ def patch_asset_file(fpath):
             "#extension GL_ARB_shading_language_420pack : enable\n\n"
         )
 
+        # Allocate unique GLCore blob indices per distinct (keywords, channel_mask, combined_glsl) so
+        # multi-pass shaders sharing a vertex DXBC blob never clobber each other and Unity receives exact
+        # keyword headers and vertex channel masks (e.g. UV1 for MultiImage/CustomAlphaMask).
+        glsl_cache = {}
         new_entries = []
-        for s_idx in range(num_subs):
-            if s_idx in vert_indices:
-                v_glsl = glsl_cache.get(s_idx, "")
-                f_idx = vert_to_frag.get(s_idx)
-                f_glsl = glsl_cache.get(f_idx, "") if f_idx is not None else ""
-                combined = (
-                    f"#ifdef VERTEX\n{gl_header}{v_glsl}\n#endif\n"
-                    f"#ifdef FRAGMENT\n{gl_header}{f_glsl}\n#endif\n"
-                )
-                new_entries.append(pack_subprogram(combined))
-            else:
-                new_entries.append(pack_subprogram(None))
+        entry_dedup = {}
+
+        def alloc_entry(glsl_str, kw_tuple, chmask):
+            key = (kw_tuple, chmask, glsl_str)
+            idx = entry_dedup.get(key)
+            if idx is None:
+                idx = len(new_entries)
+                new_entries.append(pack_subprogram(glsl_str, kw_tuple, chmask))
+                entry_dedup[key] = idx
+            return idx
+
+        if hasattr(data, 'm_ParsedForm') and data.m_ParsedForm:
+            for sub_i, sub in enumerate(data.m_ParsedForm.m_SubShaders):
+                for pass_i, p in enumerate(sub.m_Passes):
+                    name_map = dict((idx, name) for name, idx in p.m_NameIndices)
+                    v_subs = p.progVertex.m_SubPrograms if (hasattr(p, 'progVertex') and p.progVertex) else []
+                    f_subs = p.progFragment.m_SubPrograms if (hasattr(p, 'progFragment') and p.progFragment) else []
+
+                    f_orig_blobs = [fs.m_BlobIndex for fs in f_subs]
+                    for fs_i, fs in enumerate(f_subs):
+                        orig_fb = f_orig_blobs[fs_i]
+                        ckey = (sub_i, pass_i, False, orig_fb)
+                        if ckey not in glsl_cache and 0 <= orig_fb < len(dxbc_subs) and dxbc_subs[orig_fb] is not None:
+                            glsl = transpile_dxbc_to_glsl(dxbc_subs[orig_fb], fs, name_map, False, shader_name)
+                            if glsl:
+                                glsl_cache[ckey] = glsl
+
+                    for fs in f_subs:
+                        f_kws = tuple(name_map.get(k, "") for k in fs.m_KeywordIndices if name_map.get(k, ""))
+                        fs.m_BlobIndex = alloc_entry(None, f_kws, 0)
+                        fs.m_GpuProgramType = 6
+
+                    for i, vs in enumerate(v_subs):
+                        orig_vb = vs.m_BlobIndex
+                        vkey = (sub_i, pass_i, True, orig_vb)
+                        if vkey not in glsl_cache and 0 <= orig_vb < len(dxbc_subs) and dxbc_subs[orig_vb] is not None:
+                            glsl = transpile_dxbc_to_glsl(dxbc_subs[orig_vb], vs, name_map, True, shader_name)
+                            if glsl:
+                                glsl_cache[vkey] = glsl
+
+                        matched_fb = None
+                        # 1. Exact keyword match
+                        for fs_i, fs in enumerate(f_subs):
+                            if set(fs.m_KeywordIndices) == set(vs.m_KeywordIndices):
+                                matched_fb = f_orig_blobs[fs_i]
+                                break
+                        # 2. Subset keyword match
+                        if matched_fb is None:
+                            for fs_i, fs in enumerate(f_subs):
+                                if set(fs.m_KeywordIndices).issubset(set(vs.m_KeywordIndices)):
+                                    matched_fb = f_orig_blobs[fs_i]
+                                    break
+                        # 3. Fallback to index modulo
+                        if matched_fb is None and len(f_orig_blobs) > 0:
+                            matched_fb = f_orig_blobs[i % len(f_orig_blobs)]
+
+                        v_glsl = glsl_cache.get(vkey, "")
+                        f_glsl = glsl_cache.get((sub_i, pass_i, False, matched_fb), "") if matched_fb is not None else ""
+                        combined = (
+                            f"#ifdef VERTEX\n{gl_header}{v_glsl}\n#endif\n"
+                            f"#ifdef FRAGMENT\n{gl_header}{f_glsl}\n#endif\n"
+                        )
+                        v_kws = tuple(name_map.get(k, "") for k in vs.m_KeywordIndices if name_map.get(k, ""))
+                        chmask = sub_chmasks[orig_vb] if 0 <= orig_vb < len(sub_chmasks) else 0
+                        vs.m_BlobIndex = alloc_entry(combined, v_kws, chmask)
+                        vs.m_GpuProgramType = 6
 
         table_size = 4 + len(new_entries) * 8
         cur_offset = table_size
@@ -368,27 +441,12 @@ def patch_asset_file(fpath):
 
         comp_p15 = lz4.block.compress(bytes(new_decomp), mode='high_compression', store_size=False)
 
-        if 15 in platforms:
-            p15_idx = platforms.index(15)
-            data.offsets[p15_idx] = len(data.compressedBlob)
-            data.compressedLengths[p15_idx] = len(comp_p15)
-            data.decompressedLengths[p15_idx] = len(new_decomp)
-        else:
-            data.platforms.append(15)
-            data.offsets.append(len(data.compressedBlob))
-            data.compressedLengths.append(len(comp_p15))
-            data.decompressedLengths.append(len(new_decomp))
-        data.compressedBlob.extend(list(comp_p15))
+        data.platforms = [15]
+        data.offsets = [0]
+        data.compressedLengths = [len(comp_p15)]
+        data.decompressedLengths = [len(new_decomp)]
+        data.compressedBlob = list(comp_p15)
 
-        if hasattr(data, 'm_ParsedForm') and data.m_ParsedForm:
-            for sub in data.m_ParsedForm.m_SubShaders:
-                for p in sub.m_Passes:
-                    if hasattr(p, 'progVertex') and p.progVertex:
-                        for s in p.progVertex.m_SubPrograms:
-                            s.m_GpuProgramType = 6
-                    if hasattr(p, 'progFragment') and p.progFragment:
-                        for s in p.progFragment.m_SubPrograms:
-                            s.m_GpuProgramType = 6
         data.save()
         patched_shaders += 1
 

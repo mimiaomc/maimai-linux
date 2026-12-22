@@ -5,6 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 BUILD_DIR="$REPO_ROOT/build"
 UNITY_SUPPORT_DIR=""
+DOWNLOAD_UNITY=0
 PATCH_SHADERS=0
 GAME_DIR=""
 
@@ -19,11 +20,14 @@ Options:
   --build-dir <DIR>             Build directory created by make (default: ./build)
   --unity-linux-support <DIR>   Path to Unity 2018.4.7f1 Linux Playback Support
                                 (either linux64_withgfx_nondevelopment_mono or its parent dir)
+  --download-unity              Auto-download & extract Unity 2018.4.7f1 Linux Playback Support
+                                (~264 MiB) from Unity's official CDN to ~/.cache/maimai-linux
   --patch-shaders               Run tools/patch_game.py on <GAME_DIR> (creates .orig backups)
   -h, --help                    Show this help message
 
 Examples:
   $0 /path/to/SDGB
+  $0 --download-unity --patch-shaders /path/to/SDGB
   $0 --unity-linux-support /path/to/linux64_withgfx_nondevelopment_mono --patch-shaders /path/to/SDGB
 EOF
 }
@@ -39,6 +43,10 @@ while [ $# -gt 0 ]; do
             [ $# -ge 2 ] || { echo "[!] --unity-linux-support requires a value" >&2; exit 1; }
             UNITY_SUPPORT_DIR="$2"
             shift 2
+            ;;
+        --download-unity)
+            DOWNLOAD_UNITY=1
+            shift
             ;;
         --patch-shaders)
             PATCH_SHADERS=1
@@ -99,6 +107,12 @@ install_init_config() {
         echo "[+] Created default config: $dst"
     fi
 }
+
+if [ "$DOWNLOAD_UNITY" -eq 1 ] && [ -z "$UNITY_SUPPORT_DIR" ]; then
+    UNITY_CACHE_OUT="${XDG_CACHE_HOME:-$HOME/.cache}/maimai-linux/unity-2018.4.7f1-linux"
+    python3 "$REPO_ROOT/tools/fetch_unity_linux_support.py" --out-dir "$UNITY_CACHE_OUT"
+    UNITY_SUPPORT_DIR="$UNITY_CACHE_OUT"
+fi
 
 if [ -n "$UNITY_SUPPORT_DIR" ]; then
     if [ -d "$UNITY_SUPPORT_DIR/Variations/linux64_withgfx_nondevelopment_mono" ]; then

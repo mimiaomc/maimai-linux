@@ -45,6 +45,7 @@ maimai-linux/
 │   └── tools/
 │       └── dxbc2spv.c                    # 基于 libvkd3d-shader 将 Windows DXBC 转译为 SPIR-V
 └── tools/
+    ├── fetch_unity_linux_support.py      # 从 Unity 官方 CDN 自动下载并提取 2018.4.7f1 Linux Playback Support
     ├── patch_linux_player.py             # 对 Unity 2018.4.7f1 LinuxPlayer 应用 -force-glcore 6 字节补丁
     └── patch_game.py                     # 使用 dxbc2spv + spirv-cross 将游戏 Shader 转译为 Linux GLCore 资产
 ```
@@ -94,7 +95,7 @@ maimai-linux/
 请事先准备一个完整的原版 *SDGB* 游戏目录（以下记作 `<GAME_DIR>`，建议提前完整备份），并准备好：
 
 1. **Unity `2018.4.7f1` Linux Playback Support**
-   提取其中的 `Variations/linux64_withgfx_nondevelopment_mono` 目录（包含 `LinuxPlayer`、`Data/Plugins/x86_64/ScreenSelector.so`、`Data/MonoBleedingEdge/x86_64/libmonobdwgc-2.0.so`、`libMonoPosixHelper.so`、`Data/Resources/unity default resources` 等）。
+   可直接在安装时传 `--download-unity` 让脚本自动从 Unity 官方 CDN 下载、校验并提取（约 264 MiB，缓存到 `~/.cache/maimai-linux`）；也可手动自备 `Variations/linux64_withgfx_nondevelopment_mono` 目录（包含 `LinuxPlayer`、`Data/Plugins/x86_64/ScreenSelector.so`、`Data/MonoBleedingEdge/x86_64/libmonobdwgc-2.0.so`、`libMonoPosixHelper.so`、`Data/Resources/unity default resources` 等）。
 2. **MelonLoader `v0.6.4`（包含 `MelonLoader/net35/` 等托管运行库）**
    将 `MelonLoader/` 目录放入 `<GAME_DIR>/MelonLoader/`，并将你需要的其他 Mod（如 `AquaMai.dll` 等）放入 `<GAME_DIR>/Mods/`。
 3. **中文字体（可选但强烈建议）**
@@ -121,10 +122,17 @@ make GAME_DIR=/path/to/SDGB
 确保 `spirv-cross` 已在 `PATH` 中（或通过环境变量 `SPIRV_CROSS_PATH=/path/to/spirv-cross` 指定），随后执行：
 
 ```bash
+# 推荐：自动从 Unity 官方 CDN 下载 2018.4.7f1 Linux 运行时并完成部署与 Shader 转译
 bash ./scripts/install.sh \
-  --unity-linux-support /path/to/Unity/2018.4.7f1/LinuxSupport/Variations/linux64_withgfx_nondevelopment_mono \
+  --download-unity \
   --patch-shaders \
   /path/to/SDGB
+
+# 若已手动准备好本地 Linux Playback Support 目录，可改用 --unity-linux-support 指定路径：
+# bash ./scripts/install.sh \
+#   --unity-linux-support /path/to/Unity/2018.4.7f1/LinuxSupport/Variations/linux64_withgfx_nondevelopment_mono \
+#   --patch-shaders \
+#   /path/to/SDGB
 ```
 
 该脚本会自动完成以下操作：

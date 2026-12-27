@@ -51,7 +51,8 @@ def parse_sgn(dxbc_bytes, chunk_name):
         entries[reg] = f'in_{sem_name}{sem_idx}'
     return entries
 
-def transpile_dxbc_to_glsl(dxbc_bytes, sp, name_map, is_vert, shader_name=""):
+def transpile_dxbc_to_glsl(dxbc_bytes, sp, name_map, is_vert, shader_name="", sub_idx=-1):
+    stage = 'VS' if is_vert else 'FS'
     tmp_dxbc = f'/tmp/sub_{os.getpid()}_{id(dxbc_bytes)}.dxbc'
     tmp_spv = f'/tmp/sub_{os.getpid()}_{id(dxbc_bytes)}.spv'
     try:
@@ -59,9 +60,13 @@ def transpile_dxbc_to_glsl(dxbc_bytes, sp, name_map, is_vert, shader_name=""):
             f.write(dxbc_bytes)
         res = subprocess.run([VKD3D_PATH, tmp_dxbc, tmp_spv], capture_output=True)
         if res.returncode != 0:
+            err = (res.stderr or res.stdout or b'').decode('utf-8', 'replace').strip()
+            print(f"[!] dxbc2spv failed (rc={res.returncode}) on shader '{shader_name}' ({stage} blob={sub_idx}): {err}", file=sys.stderr)
             return None
         res2 = subprocess.run([SPIRV_CROSS_PATH, tmp_spv, '--version', '150', '--glsl-emit-ubo-as-plain-uniforms'], capture_output=True, text=True)
         if res2.returncode != 0:
+            err = (res2.stderr or res2.stdout or '').strip()
+            print(f"[!] spirv-cross failed (rc={res2.returncode}) on shader '{shader_name}' ({stage} blob={sub_idx}): {err}", file=sys.stderr)
             return None
         code = res2.stdout
     finally:
@@ -247,7 +252,24 @@ def transpile_dxbc_to_glsl(dxbc_bytes, sp, name_map, is_vert, shader_name=""):
         arr_decls.append('float dbgd;')
 
     decl_str = '\n'.join(uniform_decls) + '\n' + '\n'.join(arr_decls)
-    return (decl_str + '\n' + code).strip()
+    final_glsl = (decl_str + '\n' + code).strip()
+
+    # Post-transpile sanity checks so leftover tokens never fail silently at runtime
+    issues = []
+    if '._m0' in final_glsl or '_struct' in final_glsl:
+        issues.append('unstripped cb struct/._m0')
+    if 'SPIRV_Cross_Combined' in final_glsl:
+        issues.append('unmapped SPIRV_Cross_Combined sampler')
+    for m in re.finditer(r'\bcb([0-9]+)_([0-9]+)_m0\b', final_glsl):
+        if m.group(1) != m.group(2):
+            issues.append(f'mismatched cbuffer {m.group(0)}')
+            break
+    if 'void main()' not in final_glsl:
+        issues.append('missing void main()')
+    if issues:
+        print(f"[!] GLSL warning on shader '{shader_name}' ({stage} blob={sub_idx}): {', '.join(issues)}", file=sys.stderr)
+
+    return final_glsl
 
 def parse_subprogram_meta(s_data):
     """Extract (dxbc_bytes_or_None, keywords_list, channel_mask) from a Unity 2018.4 ShaderSubProgram blob."""
@@ -304,7 +326,8 @@ def pack_subprogram(glsl_str, keywords=(), channel_mask=0):
 
 def patch_asset_file(fpath):
     if not os.path.exists(fpath):
-        return
+        print(f"[!] Warning: asset file not found, skipping: {fpath}", file=sys.stderr)
+        return 0, 0, 0
     print(f"[*] Processing {fpath}...")
     bak_path = fpath + ".orig"
     if not os.path.exists(bak_path):
@@ -312,17 +335,25 @@ def patch_asset_file(fpath):
 
     env = UnityPy.load(bak_path)
     patched_shaders = 0
+    skipped_shaders = 0
+    failed_subs = 0
 
     for obj in env.objects:
         if obj.type.name != 'Shader':
             continue
         try:
             data = obj.read()
-        except Exception:
+        except Exception as e:
+            print(f"[!] Failed to read Shader object path_id={getattr(obj, 'path_id', '?')} in {fpath}: {e}", file=sys.stderr)
+            skipped_shaders += 1
             continue
 
+        shader_name = data.m_ParsedForm.m_Name if (hasattr(data, 'm_ParsedForm') and data.m_ParsedForm) else getattr(data, 'm_Name', '<unknown>')
         platforms = [p.value if hasattr(p, 'value') else p for p in data.platforms]
         if 4 not in platforms:
+            if 15 not in platforms:
+                print(f"[!] Skipping shader '{shader_name}' in {fpath}: no D3D11 (4) or GLCore (15) platform (platforms={platforms})", file=sys.stderr)
+                skipped_shaders += 1
             continue
 
         p4_idx = platforms.index(4)
@@ -332,10 +363,11 @@ def patch_asset_file(fpath):
         d_len = data.decompressedLengths[p4_idx]
         try:
             decomp = lz4.block.decompress(blob[off:off+c_len], uncompressed_size=d_len)
-        except Exception:
+        except Exception as e:
+            print(f"[!] Failed to decompress D3D11 blob for shader '{shader_name}' in {fpath}: {e}", file=sys.stderr)
+            skipped_shaders += 1
             continue
 
-        shader_name = data.m_ParsedForm.m_Name if (hasattr(data, 'm_ParsedForm') and data.m_ParsedForm) else ""
         num_subs = struct.unpack_from('<I', decomp, 0)[0]
         dxbc_subs = []
         sub_chmasks = []
@@ -382,9 +414,12 @@ def patch_asset_file(fpath):
                         orig_fb = f_orig_blobs[fs_i]
                         ckey = (sub_i, pass_i, False, orig_fb)
                         if ckey not in glsl_cache and 0 <= orig_fb < len(dxbc_subs) and dxbc_subs[orig_fb] is not None:
-                            glsl = transpile_dxbc_to_glsl(dxbc_subs[orig_fb], fs, name_map, False, shader_name)
+                            glsl = transpile_dxbc_to_glsl(dxbc_subs[orig_fb], fs, name_map, False, shader_name, orig_fb)
                             if glsl:
                                 glsl_cache[ckey] = glsl
+                            else:
+                                glsl_cache[ckey] = ""
+                                failed_subs += 1
 
                     for fs in f_subs:
                         f_kws = tuple(name_map.get(k, "") for k in fs.m_KeywordIndices if name_map.get(k, ""))
@@ -395,9 +430,12 @@ def patch_asset_file(fpath):
                         orig_vb = vs.m_BlobIndex
                         vkey = (sub_i, pass_i, True, orig_vb)
                         if vkey not in glsl_cache and 0 <= orig_vb < len(dxbc_subs) and dxbc_subs[orig_vb] is not None:
-                            glsl = transpile_dxbc_to_glsl(dxbc_subs[orig_vb], vs, name_map, True, shader_name)
+                            glsl = transpile_dxbc_to_glsl(dxbc_subs[orig_vb], vs, name_map, True, shader_name, orig_vb)
                             if glsl:
                                 glsl_cache[vkey] = glsl
+                            else:
+                                glsl_cache[vkey] = ""
+                                failed_subs += 1
 
                         matched_fb = None
                         # 1. Exact keyword match
@@ -452,12 +490,16 @@ def patch_asset_file(fpath):
 
     with open(fpath, 'wb') as f:
         f.write(env.file.save())
-    print(f"[+] {fpath} patched: {patched_shaders} shaders converted to native Linux GLCore!")
+    if skipped_shaders > 0 or failed_subs > 0:
+        print(f"[!] {fpath} patched with errors: patched={patched_shaders}, skipped={skipped_shaders}, failed_subprograms={failed_subs}", file=sys.stderr)
+    else:
+        print(f"[+] {fpath} patched: {patched_shaders} shaders converted to native Linux GLCore! (0 failures)")
+    return patched_shaders, skipped_shaders, failed_subs
 
 def main():
     if len(sys.argv) > 1 and sys.argv[1] in ('-h', '--help'):
         print(f"Usage: {sys.argv[0]} [GAME_DIR]")
-        print("Environment variables: DXBC2SPV_PATH / VKD3D_PATH, SPIRV_CROSS_PATH, MAI_ONLY")
+        print("Environment variables: DXBC2SPV_PATH / VKD3D_PATH, SPIRV_CROSS_PATH, MAI_ONLY, MAI_ALLOW_PARTIAL")
         return 0
 
     if not VKD3D_PATH:
@@ -485,11 +527,21 @@ def main():
         os.path.join(data_dir, 'resources.assets')
     ]
     only = os.environ.get('MAI_ONLY')
+    tot_patched = tot_skipped = tot_failed = 0
     for f in files:
         if only and only not in f:
             continue
-        patch_asset_file(f)
-    print("\n[+] All shaders successfully patched for Linux Native execution!")
+        p, s, fl = patch_asset_file(f)
+        tot_patched += p
+        tot_skipped += s
+        tot_failed += fl
+
+    if tot_skipped > 0 or tot_failed > 0:
+        print(f"\n[!] Shader patching completed with errors: patched={tot_patched}, skipped={tot_skipped}, failed_subprograms={tot_failed}", file=sys.stderr)
+        if not os.environ.get('MAI_ALLOW_PARTIAL'):
+            return 1
+    else:
+        print(f"\n[+] All {tot_patched} shaders successfully patched for Linux Native execution! (0 errors)")
     return 0
 
 if __name__ == '__main__':

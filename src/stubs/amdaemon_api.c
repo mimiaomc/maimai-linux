@@ -28,14 +28,35 @@ static int stub_log(const char *fmt, ...) {
 
 static uint64_t dummy_struct[4096] = {0};
 
-/* ---- Credit & Coin Configuration + Unity Input Polling ---- */
+/* ---- Credit, Coin & System Switch (TEST / SERVICE) Configuration + Unity Input Polling ---- */
+static uint64_t g_input_system_unit[64] = {0};
+static uint64_t g_input_player_units[2][64] = {{0}, {0}};
+
+typedef struct {
+    int prev_on;
+    int is_on;
+    int on_edge;
+    int off_edge;
+} sys_switch_state_t;
+
+static sys_switch_state_t g_sw_coin = {0, 0, 0, 0};
+static sys_switch_state_t g_sw_test = {0, 0, 0, 0};
+static sys_switch_state_t g_sw_service = {0, 0, 0, 0};
+static int g_sequence_is_test = 0;
+
 static uint32_t g_coins = 0;
 static uint32_t g_coins_per_credit = 1;
 static uint32_t g_total_coins = 0;
+static uint32_t g_coin_credits = 0;
+static uint32_t g_service_credits = 0;
 static uint32_t g_total_credits = 0;
 static int g_free_play = 0;
-static int32_t g_coin_keycode = 53; /* UnityEngine.KeyCode.Alpha5 ('5') */
+static int32_t g_coin_keycode = 53;    /* UnityEngine.KeyCode.Alpha5 ('5') */
 static char g_coin_key_name[64] = "5";
+static int32_t g_test_keycode = 57;    /* UnityEngine.KeyCode.Alpha9 ('9') */
+static char g_test_key_name[64] = "9";
+static int32_t g_service_keycode = 48; /* UnityEngine.KeyCode.Alpha0 ('0') */
+static char g_service_key_name[64] = "0";
 static char g_coin_config_path[PATH_MAX] = "";
 static int g_coin_initialized = 0;
 static uint32_t g_pending_coin_sound = 0; /* 0 = none, 1 = Coin, 2 = Credit */
@@ -51,35 +72,117 @@ static char *trim_ascii(char *s) {
     return s;
 }
 
-static int32_t parse_unity_keycode(const char *s) {
-    if (!s || !*s) return 53;
-    if (strcasecmp(s, "none") == 0 || strcmp(s, "0") == 0) return 0;
+static int32_t parse_unity_keycode(const char *s, int32_t default_kc) {
+    if (!s || !*s) return default_kc;
+    if (strcasecmp(s, "none") == 0 || strcasecmp(s, "off") == 0 || strcasecmp(s, "disabled") == 0) {
+        return 0;
+    }
     if (strlen(s) == 1) {
         unsigned char c = (unsigned char)s[0];
         if (c >= '0' && c <= '9') return 48 + (c - '0');
-        c = (unsigned char)tolower(c);
-        if (c >= 'a' && c <= 'z') return 97 + (c - 'a');
+        unsigned char lc = (unsigned char)tolower(c);
+        if (lc >= 'a' && lc <= 'z') return 97 + (lc - 'a');
+        switch (c) {
+            case '-': return 45;
+            case '=': return 61;
+            case '`': return 96;
+            case '[': return 91;
+            case ']': return 93;
+            case '\\': return 92;
+            case ';': return 59;
+            case '\'': return 39;
+            case ',': return 44;
+            case '.': return 46;
+            case '/': return 47;
+            default: break;
+        }
     }
     if (strncasecmp(s, "alpha", 5) == 0 && s[5] >= '0' && s[5] <= '9' && s[6] == '\0') {
         return 48 + (s[5] - '0');
     }
-    if (strncasecmp(s, "keypad", 6) == 0 && s[6] >= '0' && s[6] <= '9' && s[7] == '\0') {
+    if ((s[0] == 'D' || s[0] == 'd') && s[1] >= '0' && s[1] <= '9' && s[2] == '\0') {
+        return 48 + (s[1] - '0');
+    }
+    if ((strncasecmp(s, "keypad", 6) == 0 && s[6] >= '0' && s[6] <= '9' && s[7] == '\0') ||
+        (strncasecmp(s, "numpad", 6) == 0 && s[6] >= '0' && s[6] <= '9' && s[7] == '\0')) {
         return 256 + (s[6] - '0');
     }
     if ((s[0] == 'F' || s[0] == 'f') && isdigit((unsigned char)s[1])) {
-        int fn = atoi(s + 1);
-        if (fn >= 1 && fn <= 12) return 281 + fn;
+        char *fend = NULL;
+        long fn = strtol(s + 1, &fend, 10);
+        if (fend && *fend == '\0' && fn >= 1 && fn <= 15) return (int32_t)(281 + fn);
     }
     if (strcasecmp(s, "space") == 0) return 32;
     if (strcasecmp(s, "return") == 0 || strcasecmp(s, "enter") == 0) return 13;
+    if (strcasecmp(s, "keypadenter") == 0 || strcasecmp(s, "numpadenter") == 0) return 271;
     if (strcasecmp(s, "insert") == 0 || strcasecmp(s, "ins") == 0) return 277;
+    if (strcasecmp(s, "delete") == 0 || strcasecmp(s, "del") == 0) return 127;
+    if (strcasecmp(s, "home") == 0) return 278;
+    if (strcasecmp(s, "end") == 0) return 279;
+    if (strcasecmp(s, "pageup") == 0 || strcasecmp(s, "pgup") == 0) return 280;
+    if (strcasecmp(s, "pagedown") == 0 || strcasecmp(s, "pgdn") == 0) return 281;
+    if (strcasecmp(s, "uparrow") == 0 || strcasecmp(s, "up") == 0) return 273;
+    if (strcasecmp(s, "downarrow") == 0 || strcasecmp(s, "down") == 0) return 274;
+    if (strcasecmp(s, "rightarrow") == 0 || strcasecmp(s, "right") == 0) return 275;
+    if (strcasecmp(s, "leftarrow") == 0 || strcasecmp(s, "left") == 0) return 276;
     if (strcasecmp(s, "tab") == 0) return 9;
-    if (strcasecmp(s, "backspace") == 0) return 8;
-    if (strcasecmp(s, "keypadenter") == 0) return 271;
+    if (strcasecmp(s, "backspace") == 0 || strcasecmp(s, "back") == 0) return 8;
+    if (strcasecmp(s, "escape") == 0 || strcasecmp(s, "esc") == 0) return 27;
+    if (strcasecmp(s, "pause") == 0 || strcasecmp(s, "break") == 0) return 19;
+    if (strcasecmp(s, "scrolllock") == 0) return 302;
+    if (strcasecmp(s, "capslock") == 0) return 301;
+    if (strcasecmp(s, "numlock") == 0) return 300;
+    if (strcasecmp(s, "print") == 0 || strcasecmp(s, "printscreen") == 0 || strcasecmp(s, "sysreq") == 0) return 316;
+    if (strcasecmp(s, "minus") == 0) return 45;
+    if (strcasecmp(s, "equals") == 0 || strcasecmp(s, "plus") == 0) return 61;
+    if (strcasecmp(s, "backquote") == 0 || strcasecmp(s, "tilde") == 0) return 96;
+    if (strcasecmp(s, "leftshift") == 0 || strcasecmp(s, "lshift") == 0) return 304;
+    if (strcasecmp(s, "rightshift") == 0 || strcasecmp(s, "rshift") == 0) return 303;
+    if (strcasecmp(s, "leftcontrol") == 0 || strcasecmp(s, "leftctrl") == 0 || strcasecmp(s, "lctrl") == 0) return 306;
+    if (strcasecmp(s, "rightcontrol") == 0 || strcasecmp(s, "rightctrl") == 0 || strcasecmp(s, "rctrl") == 0) return 305;
+    if (strcasecmp(s, "leftalt") == 0 || strcasecmp(s, "lalt") == 0) return 308;
+    if (strcasecmp(s, "rightalt") == 0 || strcasecmp(s, "ralt") == 0) return 307;
+
+    /* Support segatools-style Windows Virtual-Key hex codes (e.g. 0x39='9', 0x30='0', 0x35='5') */
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        char *hend = NULL;
+        long vk = strtol(s, &hend, 16);
+        if (hend && *hend == '\0') {
+            if (vk == 0) return 0;
+            if (vk >= 0x30 && vk <= 0x39) return (int32_t)(48 + (vk - 0x30));
+            if (vk >= 0x41 && vk <= 0x5A) return (int32_t)(97 + (vk - 0x41));
+            if (vk >= 0x60 && vk <= 0x69) return (int32_t)(256 + (vk - 0x60));
+            if (vk >= 0x70 && vk <= 0x7E) return (int32_t)(282 + (vk - 0x70));
+            switch (vk) {
+                case 0x08: return 8;
+                case 0x09: return 9;
+                case 0x0D: return 13;
+                case 0x13: return 19;
+                case 0x1B: return 27;
+                case 0x20: return 32;
+                case 0x21: return 280;
+                case 0x22: return 281;
+                case 0x23: return 279;
+                case 0x24: return 278;
+                case 0x25: return 276;
+                case 0x26: return 273;
+                case 0x27: return 275;
+                case 0x28: return 274;
+                case 0x2D: return 277;
+                case 0x2E: return 127;
+                case 0x91: return 302;
+                case 0xBB: return 61;
+                case 0xBD: return 45;
+                case 0xC0: return 96;
+                default: break;
+            }
+        }
+    }
+
     char *end = NULL;
     long v = strtol(s, &end, 10);
     if (end && *end == '\0' && v > 0) return (int32_t)v;
-    return 53;
+    return default_kc;
 }
 
 static void resolve_exe_dir_file(char *out, size_t out_sz, const char *filename) {
@@ -116,16 +219,22 @@ static void save_coin_config(void) {
     if (!f) f = fopen(g_coin_config_path, "w");
     else {
         fprintf(f,
-            "# maimai DX Linux 投币与点数配置文件\n"
+            "# maimai DX Linux 投币、点数与机台系统按键配置文件\n"
             "# 当前持有的币数（按投币键会自动累加并保存，扣点会自动扣除）\n"
             "coins = %u\n\n"
             "# 投多少币兑换 1 点数 (Credit)\n"
             "coins_per_credit = %u\n\n"
-            "# 投币按键（仅在游戏窗口聚焦时生效；支持 0-9 / A-Z / F1-F12 / Insert / Space / Return / Keypad0-9 / None）\n"
-            "coin_key = %s\n\n"
+            "# 投币 / 测试 (TEST) / 服务 (SERVICE) 按键（仅在游戏窗口聚焦时生效）\n"
+            "# 支持 0-9 / A-Z / F1-F15 / Insert / Delete / Home / End / PageUp / PageDown /\n"
+            "# Space / Return / Tab / Escape / ScrollLock / Pause / Keypad0-9 / 0x.. (VK) / None\n"
+            "coin_key = %s\n"
+            "test_key = %s\n"
+            "service_key = %s\n\n"
             "# 是否开启免费游玩模式 (true / false)\n"
             "free_play = %s\n",
-            g_coins, g_coins_per_credit, g_coin_key_name, g_free_play ? "true" : "false");
+            g_coins, g_coins_per_credit,
+            g_coin_key_name, g_test_key_name, g_service_key_name,
+            g_free_play ? "true" : "false");
         fclose(f);
         if (rename(tmp_path, g_coin_config_path) != 0) {
             remove(tmp_path);
@@ -133,8 +242,11 @@ static void save_coin_config(void) {
         return;
     }
     if (!f) return;
-    fprintf(f, "coins = %u\ncoins_per_credit = %u\ncoin_key = %s\nfree_play = %s\n",
-            g_coins, g_coins_per_credit, g_coin_key_name, g_free_play ? "true" : "false");
+    fprintf(f,
+            "coins = %u\ncoins_per_credit = %u\ncoin_key = %s\ntest_key = %s\nservice_key = %s\nfree_play = %s\n",
+            g_coins, g_coins_per_credit,
+            g_coin_key_name, g_test_key_name, g_service_key_name,
+            g_free_play ? "true" : "false");
     fclose(f);
 }
 
@@ -145,6 +257,8 @@ static void load_coin_config(void) {
         save_coin_config();
         return;
     }
+    int has_test_key = 0;
+    int has_service_key = 0;
     char line[256];
     while (fgets(line, sizeof(line), f)) {
         char *hash = strchr(line, '#');
@@ -164,13 +278,24 @@ static void load_coin_config(void) {
             g_coins_per_credit = val >= 1 ? (uint32_t)val : 1;
         } else if (strcmp(k, "coin_key") == 0) {
             snprintf(g_coin_key_name, sizeof(g_coin_key_name), "%s", v);
-            g_coin_keycode = parse_unity_keycode(v);
+            g_coin_keycode = parse_unity_keycode(v, 53);
+        } else if (strcmp(k, "test_key") == 0) {
+            has_test_key = 1;
+            snprintf(g_test_key_name, sizeof(g_test_key_name), "%s", v);
+            g_test_keycode = parse_unity_keycode(v, 57);
+        } else if (strcmp(k, "service_key") == 0) {
+            has_service_key = 1;
+            snprintf(g_service_key_name, sizeof(g_service_key_name), "%s", v);
+            g_service_keycode = parse_unity_keycode(v, 48);
         } else if (strcmp(k, "free_play") == 0) {
             g_free_play = (strcasecmp(v, "true") == 0 || strcmp(v, "1") == 0 ||
                            strcasecmp(v, "yes") == 0 || strcasecmp(v, "on") == 0);
         }
     }
     fclose(f);
+    if (!has_test_key || !has_service_key) {
+        save_coin_config();
+    }
 }
 
 static void init_coin_system_once(void) {
@@ -178,9 +303,15 @@ static void init_coin_system_once(void) {
     g_coin_initialized = 1;
     load_coin_config();
     g_total_coins = g_coins;
-    g_total_credits = g_coins / g_coins_per_credit;
-    stub_log("[LinuxStub:amdaemon_api] coin_config=%s coins=%u coins_per_credit=%u coin_key=%s(%d) free_play=%d\n",
-             g_coin_config_path, g_coins, g_coins_per_credit, g_coin_key_name, g_coin_keycode, g_free_play);
+    g_coin_credits = g_coins / g_coins_per_credit;
+    g_service_credits = 0;
+    g_total_credits = g_coin_credits;
+    stub_log("[LinuxStub:amdaemon_api] coin_config=%s coins=%u coins_per_credit=%u coin_key=%s(%d) test_key=%s(%d) service_key=%s(%d) free_play=%d\n",
+             g_coin_config_path, g_coins, g_coins_per_credit,
+             g_coin_key_name, g_coin_keycode,
+             g_test_key_name, g_test_keycode,
+             g_service_key_name, g_service_keycode,
+             g_free_play);
 }
 
 static void insert_one_coin(void) {
@@ -190,6 +321,7 @@ static void insert_one_coin(void) {
     if (g_total_coins < 0xFFFFFFFFu) g_total_coins++;
     uint32_t new_credits = g_coins / g_coins_per_credit;
     if (new_credits > prev_credits) {
+        if (g_coin_credits < 0xFFFFFFFFu) g_coin_credits++;
         if (g_total_credits < 0xFFFFFFFFu) g_total_credits++;
         g_pending_coin_sound = 2; /* Credit */
     } else {
@@ -200,8 +332,31 @@ static void insert_one_coin(void) {
              g_coins, g_coins / g_coins_per_credit, g_coins % g_coins_per_credit);
 }
 
-static void poll_coin_key(void) {
-    if (g_coin_keycode <= 0) return;
+static void insert_service_credit(void) {
+    init_coin_system_once();
+    if (!g_free_play) {
+        uint32_t add = g_coins_per_credit;
+        if (g_coins + add <= 9999) g_coins += add;
+        else g_coins = 9999;
+        save_coin_config();
+    }
+    if (g_service_credits < 0xFFFFFFFFu) g_service_credits++;
+    if (g_total_credits < 0xFFFFFFFFu) g_total_credits++;
+    g_pending_coin_sound = 2; /* Credit */
+    stub_log("[LinuxStub:amdaemon_api] Service credit inserted -> coins=%u credit=%u service_credits=%u\n",
+             g_coins, g_coins / g_coins_per_credit, g_service_credits);
+}
+
+static void update_sys_switch_state(sys_switch_state_t *sw, int cur) {
+    int prev = sw->prev_on;
+    sw->is_on = cur ? 1 : 0;
+    sw->on_edge = (cur && !prev) ? 1 : 0;
+    sw->off_edge = (!cur && prev) ? 1 : 0;
+    sw->prev_on = sw->is_on;
+}
+
+static void poll_system_keys(void) {
+    if (g_coin_keycode <= 0 && g_test_keycode <= 0 && g_service_keycode <= 0) return;
 
     typedef void *(*fn_mono_domain_get_t)(void);
     typedef void *(*fn_mono_image_loaded_t)(const char *name);
@@ -221,6 +376,7 @@ static void poll_coin_key(void) {
     static fn_mono_class_get_method_from_name_t p_get_method = NULL;
     static fn_mono_runtime_invoke_t p_invoke = NULL;
     static fn_mono_object_unbox_t p_unbox = NULL;
+    static void *s_get_key_method = NULL;
     static void *s_get_keydown_method = NULL;
 
     if (!mono_resolved) {
@@ -239,7 +395,7 @@ static void poll_coin_key(void) {
         return;
     }
 
-    if (!s_get_keydown_method) {
+    if (!s_get_keydown_method || !s_get_key_method) {
         void *dom = p_domain_get();
         if (!dom) return;
         void *img = p_image_loaded("UnityEngine.CoreModule");
@@ -250,18 +406,53 @@ static void poll_coin_key(void) {
         if (!img) return;
         void *cls = p_class_from_name(img, "UnityEngine", "Input");
         if (!cls) return;
-        s_get_keydown_method = p_get_method(cls, "GetKeyDownInt", 1);
-        if (!s_get_keydown_method) return;
+        if (!s_get_key_method) s_get_key_method = p_get_method(cls, "GetKeyInt", 1);
+        if (!s_get_keydown_method) s_get_keydown_method = p_get_method(cls, "GetKeyDownInt", 1);
+        if (!s_get_keydown_method && !s_get_key_method) return;
     }
 
-    int32_t kc = g_coin_keycode;
-    void *args[1] = { &kc };
-    void *exc = NULL;
-    void *ret = p_invoke(s_get_keydown_method, NULL, args, &exc);
-    if (exc || !ret) return;
-    uint8_t pressed = *(uint8_t *)p_unbox(ret);
-    if (pressed) {
+    #define QUERY_UNITY_KEY_ACTIVE(keycode, out_active) do { \
+        int _act = 0; \
+        int32_t _kc = (keycode); \
+        if (_kc > 0) { \
+            void *_args[1] = { &_kc }; \
+            if (s_get_key_method) { \
+                void *_exc = NULL; \
+                void *_ret = p_invoke(s_get_key_method, NULL, _args, &_exc); \
+                if (!_exc && _ret && *(uint8_t *)p_unbox(_ret)) _act = 1; \
+            } \
+            if (!_act && s_get_keydown_method) { \
+                void *_exc = NULL; \
+                void *_ret = p_invoke(s_get_keydown_method, NULL, _args, &_exc); \
+                if (!_exc && _ret && *(uint8_t *)p_unbox(_ret)) _act = 1; \
+            } \
+        } \
+        (out_active) = _act; \
+    } while (0)
+
+    int coin_active = 0;
+    int test_active = 0;
+    int service_active = 0;
+    QUERY_UNITY_KEY_ACTIVE(g_coin_keycode, coin_active);
+    QUERY_UNITY_KEY_ACTIVE(g_test_keycode, test_active);
+    QUERY_UNITY_KEY_ACTIVE(g_service_keycode, service_active);
+    #undef QUERY_UNITY_KEY_ACTIVE
+
+    update_sys_switch_state(&g_sw_coin, coin_active);
+    update_sys_switch_state(&g_sw_test, test_active);
+    update_sys_switch_state(&g_sw_service, service_active);
+
+    if (g_sw_coin.on_edge && !g_sequence_is_test) {
         insert_one_coin();
+    }
+    if (g_sw_test.on_edge) {
+        stub_log("[LinuxStub:amdaemon_api] TEST key pressed (is_test=%d)\n", g_sequence_is_test);
+    }
+    if (g_sw_service.on_edge) {
+        stub_log("[LinuxStub:amdaemon_api] SERVICE key pressed (is_test=%d)\n", g_sequence_is_test);
+        if (!g_sequence_is_test) {
+            insert_service_credit();
+        }
     }
 }
 
@@ -2682,7 +2873,7 @@ int64_t Core_execute(void) {
     int64_t res = 0;
     init_coin_system_once();
     init_net_system_once();
-    poll_coin_key();
+    poll_system_keys();
     if (count < 3) { printf("[LinuxStub:amdaemon_api] Core_execute() -> %lld\n", (long long)res); fflush(stdout); count++; }
     return res;
 }
@@ -2788,7 +2979,7 @@ int64_t CreditBookkeeping_CoinChuteCount_get(void) {
 int64_t CreditBookkeeping_coinCredit_get(void *ptr) {
     (void)ptr;
     init_coin_system_once();
-    return (int64_t)g_total_credits;
+    return (int64_t)g_coin_credits;
 }
 
 int64_t CreditBookkeeping_coins_get(void *ptr, int32_t chute_index) {
@@ -2809,7 +3000,8 @@ int64_t CreditBookkeeping_eMoneyCredit_get(void *ptr) {
 
 int64_t CreditBookkeeping_serviceCredit_get(void *ptr) {
     (void)ptr;
-    return 0;
+    init_coin_system_once();
+    return (int64_t)g_service_credits;
 }
 
 int64_t CreditBookkeeping_totalCoin_get(void *ptr) {
@@ -3763,57 +3955,62 @@ int64_t InputId_MaxLength_get(void) {
     return res;
 }
 
-int64_t InputUnit_exists(void) {
+static void amd_id_to_ascii(const void *raw, char *out, size_t cap);
+
+static const sys_switch_state_t *find_sys_switch_state(const void *unit, const char *id) {
+    if (unit == (const void *)g_input_system_unit) {
+        if (strcmp(id, "test") == 0) return &g_sw_test;
+        if (strcmp(id, "service") == 0) return &g_sw_service;
+    }
+    return NULL;
+}
+
+int64_t InputUnit_exists(void *unit, const void *id_value) {
+    (void)unit;
+    char id[64]; amd_id_to_ascii(id_value, id, sizeof(id));
     static int count = 0;
-    int64_t res = (int64_t)dummy_struct;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] InputUnit_exists() -> %lld\n", (long long)res); fflush(stdout); count++; }
+    int64_t res = 1;
+    if (count < 3) { printf("[LinuxStub:amdaemon_api] InputUnit_exists(%s) -> %lld\n", id, (long long)res); fflush(stdout); count++; }
     return res;
 }
 
-int64_t InputUnit_getDelta(void) {
-    static int count = 0;
-    int64_t res = (int64_t)dummy_struct;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] InputUnit_getDelta() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+int64_t InputUnit_getDelta(void *unit, const void *id_value) {
+    char id[64]; amd_id_to_ascii(id_value, id, sizeof(id));
+    const sys_switch_state_t *sw = find_sys_switch_state(unit, id);
+    if (sw) return sw->on_edge ? 1 : (sw->off_edge ? -1 : 0);
+    return 0;
 }
 
-int64_t InputUnit_getDirectValue(void) {
-    static int count = 0;
-    int64_t res = (int64_t)dummy_struct;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] InputUnit_getDirectValue() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+int64_t InputUnit_getDirectValue(void *unit, const void *id_value) {
+    char id[64]; amd_id_to_ascii(id_value, id, sizeof(id));
+    const sys_switch_state_t *sw = find_sys_switch_state(unit, id);
+    if (sw) return sw->is_on ? 1 : 0;
+    return (strncmp(id, "button_", 7) == 0) ? 1 : 0;
 }
 
-int64_t InputUnit_getMaxValue(void) {
-    static int count = 0;
-    int64_t res = (int64_t)dummy_struct;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] InputUnit_getMaxValue() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+int64_t InputUnit_getMaxValue(void *unit, const void *id_value) {
+    (void)unit; (void)id_value;
+    return 1;
 }
 
-int64_t InputUnit_getMinValue(void) {
-    static int count = 0;
-    int64_t res = (int64_t)dummy_struct;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] InputUnit_getMinValue() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+int64_t InputUnit_getMinValue(void *unit, const void *id_value) {
+    (void)unit; (void)id_value;
+    return 0;
 }
 
-int64_t InputUnit_getSwitchFlipDelta(void) {
-    static int count = 0;
-    int64_t res = (int64_t)dummy_struct;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] InputUnit_getSwitchFlipDelta() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+int64_t InputUnit_getSwitchFlipDelta(void *unit, const void *id_value, int32_t to_on) {
+    char id[64]; amd_id_to_ascii(id_value, id, sizeof(id));
+    const sys_switch_state_t *sw = find_sys_switch_state(unit, id);
+    if (sw) return to_on ? (sw->on_edge ? 1 : 0) : (sw->off_edge ? 1 : 0);
+    return 0;
 }
 
-int64_t InputUnit_getValue(void) {
-    static int count = 0;
-    int64_t res = (int64_t)dummy_struct;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] InputUnit_getValue() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+int64_t InputUnit_getValue(void *unit, const void *id_value) {
+    char id[64]; amd_id_to_ascii(id_value, id, sizeof(id));
+    const sys_switch_state_t *sw = find_sys_switch_state(unit, id);
+    if (sw) return sw->is_on ? 1 : 0;
+    return (strncmp(id, "button_", 7) == 0) ? 1 : 0;
 }
-
-static uint64_t g_input_system_unit[64] = {0};
-static uint64_t g_input_player_units[2][64] = {{0}, {0}};
 
 int64_t Input_getPlayer(int32_t index) {
     static int count = 0;
@@ -4662,10 +4859,9 @@ int64_t Sequence_beginPlay(void) {
 }
 
 int64_t Sequence_beginTest(void) {
-    static int count = 0;
-    int64_t res = 0;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] Sequence_beginTest() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+    g_sequence_is_test = 1;
+    printf("[LinuxStub:amdaemon_api] Sequence_beginTest() -> 1\n"); fflush(stdout);
+    return 1;
 }
 
 int64_t Sequence_clearBackup(void) {
@@ -4690,10 +4886,10 @@ int64_t Sequence_endPlay(void) {
 }
 
 int64_t Sequence_endTest(void) {
-    static int count = 0;
-    int64_t res = 0;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] Sequence_endTest() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+    int prev = g_sequence_is_test;
+    g_sequence_is_test = 0;
+    if (prev) { printf("[LinuxStub:amdaemon_api] Sequence_endTest() -> 1\n"); fflush(stdout); }
+    return 1;
 }
 
 int64_t Sequence_getBookkeeping(void) {
@@ -4747,7 +4943,7 @@ int64_t Sequence_isPlayingAny(void) {
 
 int64_t Sequence_isTest(void) {
     static int count = 0;
-    int64_t res = 0;
+    int64_t res = g_sequence_is_test ? 1 : 0;
     if (count < 3) { printf("[LinuxStub:amdaemon_api] Sequence_isTest() -> %lld\n", (long long)res); fflush(stdout); count++; }
     return res;
 }
@@ -4805,8 +5001,9 @@ static void amd_id_to_ascii(const void *raw, char *out, size_t cap) {
 }
 
 int64_t SwitchInput_getFlipDelta(void *unit, const void *id_value, int32_t to_on) {
-    (void)unit; (void)to_on;
     char id[64]; amd_id_to_ascii(id_value, id, sizeof(id));
+    const sys_switch_state_t *sw = find_sys_switch_state(unit, id);
+    if (sw) return to_on ? (sw->on_edge ? 1 : 0) : (sw->off_edge ? 1 : 0);
     static int count = 0;
     int64_t res = 0;
     if (count < 3) { printf("[LinuxStub:amdaemon_api] SwitchInput_getFlipDelta(%s, %d) -> %lld\n", id, to_on, (long long)res); fflush(stdout); count++; }
@@ -4814,8 +5011,9 @@ int64_t SwitchInput_getFlipDelta(void *unit, const void *id_value, int32_t to_on
 }
 
 int64_t SwitchInput_hasFlipNow(void *unit, const void *id_value) {
-    (void)unit;
     char id[64]; amd_id_to_ascii(id_value, id, sizeof(id));
+    const sys_switch_state_t *sw = find_sys_switch_state(unit, id);
+    if (sw) return (sw->on_edge || sw->off_edge) ? 1 : 0;
     static int count = 0;
     int64_t res = 0;
     if (count < 3) { printf("[LinuxStub:amdaemon_api] SwitchInput_hasFlipNow(%s) -> %lld\n", id, (long long)res); fflush(stdout); count++; }
@@ -4823,8 +5021,9 @@ int64_t SwitchInput_hasFlipNow(void *unit, const void *id_value) {
 }
 
 int64_t SwitchInput_hasOffNow(void *unit, const void *id_value) {
-    (void)unit;
     char id[64]; amd_id_to_ascii(id_value, id, sizeof(id));
+    const sys_switch_state_t *sw = find_sys_switch_state(unit, id);
+    if (sw) return sw->off_edge ? 1 : 0;
     static int count = 0;
     int64_t res = 0;
     if (count < 3) { printf("[LinuxStub:amdaemon_api] SwitchInput_hasOffNow(%s) -> %lld\n", id, (long long)res); fflush(stdout); count++; }
@@ -4832,8 +5031,9 @@ int64_t SwitchInput_hasOffNow(void *unit, const void *id_value) {
 }
 
 int64_t SwitchInput_hasOnNow(void *unit, const void *id_value) {
-    (void)unit;
     char id[64]; amd_id_to_ascii(id_value, id, sizeof(id));
+    const sys_switch_state_t *sw = find_sys_switch_state(unit, id);
+    if (sw) return sw->on_edge ? 1 : 0;
     static int count = 0;
     int64_t res = 0;
     if (count < 3) { printf("[LinuxStub:amdaemon_api] SwitchInput_hasOnNow(%s) -> %lld\n", id, (long long)res); fflush(stdout); count++; }
@@ -4841,8 +5041,9 @@ int64_t SwitchInput_hasOnNow(void *unit, const void *id_value) {
 }
 
 int64_t SwitchInput_isFlipNow(void *unit, const void *id_value) {
-    (void)unit;
     char id[64]; amd_id_to_ascii(id_value, id, sizeof(id));
+    const sys_switch_state_t *sw = find_sys_switch_state(unit, id);
+    if (sw) return (sw->on_edge || sw->off_edge) ? 1 : 0;
     static int count = 0;
     int64_t res = 0;
     if (count < 3) { printf("[LinuxStub:amdaemon_api] SwitchInput_isFlipNow(%s) -> %lld\n", id, (long long)res); fflush(stdout); count++; }
@@ -4850,8 +5051,9 @@ int64_t SwitchInput_isFlipNow(void *unit, const void *id_value) {
 }
 
 int64_t SwitchInput_isOffNow(void *unit, const void *id_value) {
-    (void)unit;
     char id[64]; amd_id_to_ascii(id_value, id, sizeof(id));
+    const sys_switch_state_t *sw = find_sys_switch_state(unit, id);
+    if (sw) return sw->off_edge ? 1 : 0;
     static int count = 0;
     int64_t res = 0;
     if (count < 3) { printf("[LinuxStub:amdaemon_api] SwitchInput_isOffNow(%s) -> %lld\n", id, (long long)res); fflush(stdout); count++; }
@@ -4859,8 +5061,9 @@ int64_t SwitchInput_isOffNow(void *unit, const void *id_value) {
 }
 
 int64_t SwitchInput_isOn(void *unit, const void *id_value) {
-    (void)unit;
     char id[64]; amd_id_to_ascii(id_value, id, sizeof(id));
+    const sys_switch_state_t *sw = find_sys_switch_state(unit, id);
+    if (sw) return sw->is_on ? 1 : 0;
     static int count = 0;
     /* JVS player buttons (button_01..button_08) are active-low (_invert = true): idle HIGH = 1 */
     int64_t res = (strncmp(id, "button_", 7) == 0) ? 1 : 0;
@@ -4869,8 +5072,9 @@ int64_t SwitchInput_isOn(void *unit, const void *id_value) {
 }
 
 int64_t SwitchInput_isOnNow(void *unit, const void *id_value) {
-    (void)unit;
     char id[64]; amd_id_to_ascii(id_value, id, sizeof(id));
+    const sys_switch_state_t *sw = find_sys_switch_state(unit, id);
+    if (sw) return sw->on_edge ? 1 : 0;
     static int count = 0;
     int64_t res = 0;
     if (count < 3) { printf("[LinuxStub:amdaemon_api] SwitchInput_isOnNow(%s) -> %lld\n", id, (long long)res); fflush(stdout); count++; }

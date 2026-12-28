@@ -200,11 +200,14 @@ Hid2P=
 - `keychip_id` / `board_id`：替换为你的有效机台号 / 加密狗 ID（支持 `A63E-01EXXXXXXXX` 16 位格式或 11 位短格式）
 - `game_id` / `title_ver` / `region_code` / `ssl_verify` / `timeout_sec`
 
-### 4. 投币配置：`<GAME_DIR>/coin_config.ini`
+### 4. 投币与机台系统按键配置：`<GAME_DIR>/coin_config.ini`
 
 - `coins`：当前保存币数
 - `coins_per_credit`：每点数所需币数
-- `coin_key`：游戏窗口聚焦时生效的投币按键（如 `5`、`Insert`、`Space` 等）
+- `coin_key`：投币按键（默认 `5`，仅在游戏窗口聚焦时生效）
+- `test_key`：机台 `TEST` 测试键（默认 `9`；游戏中按下进入测试菜单，测试菜单内用于向下移动光标）
+- `service_key`：机台 `SERVICE` 服务键（默认 `0`；测试菜单内用于确认选项，正常游戏画面下按一次增加 1 个服务点数 Service Credit）
+- 按键字段支持 `0-9`、`A-Z`、`F1-F15`、`Insert`、`Delete`、`Home`、`End`、`PageUp`、`PageDown`、`Space`、`Return`、`Tab`、`Escape`、`ScrollLock`、`Pause`、`Keypad0-9`、`segatools` 风格的 `0x..` 虚拟键码，或填 `None` 禁用
 - `free_play`：`true` / `false`
 
 ### 5. 音频输出路由配置：`<GAME_DIR>/audio_config.ini`

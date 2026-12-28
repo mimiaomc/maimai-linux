@@ -71,24 +71,27 @@ maimai-linux/
 
 ## 环境要求
 
-### 1. 构建工具与系统依赖
+### 1. 系统依赖（按使用场景区分）
 
-以 **Fedora** 为例（其他发行版请安装对应包）：
+#### A. 游戏运行时依赖（运行游戏必须）
+- **显示与图形**：OpenGL Core 3.3+ 驱动（`libGL.so.1`）以及 **X11** 或 **Wayland + XWayland** 显示环境（Unity `2018.4.7f1` 依赖 X11 窗口接口，纯无 XWayland 的 Wayland 会话无法直接启动）
+- **网络与压缩**：`curl`（`/usr/bin/curl`）、`zlib`（`libz.so.1`）
+- **音频输出**：PulseAudio 或 `pipewire-pulse`（`libpulse-simple.so.0`）；如需配置多设备输出，可配合 `pactl` 查询设备名
+- **视频解码**：`libvpx`（运行时自动探测 `libvpx.so.12` / `.11` / `.10` / `.9` / `.8` / `.7` / `.so` 及解码器 ABI）
+- **基础运行库**：`glibc`、`libstdc++.so.6`、`libgcc_s.so.1`（桌面发行版通常自带）
 
-- **编译工具**：`gcc`、`make`
-- **Shader 转译依赖**：
-  - `libvkd3d-shader` 开发头文件与动态库（例如 Fedora: `vkd3d-devel` / `libvkd3d-shader-devel`；Debian/Ubuntu: `libvkd3d-shader-dev`）
+#### B. 首次部署 / Shader 转译依赖（使用 Release 预编译包也需要）
+- **Python 3 与转译库**：`python3`、`UnityPy`、`lz4`（例如 `pip install UnityPy lz4`，仅 `tools/patch_game.py` 需要；`--download-unity` 自动拉取 Unity 运行时仅依赖 Python 3 标准库与可选 `curl`，无需 `7z` / `xar` / `cpio`）
+- **Shader 转译工具链**：
+  - `libvkd3d-shader` 运行库（`libvkd3d-shader.so.1`，供 `dxbc2spv` 调用；如 Fedora: `libvkd3d-shader`，Debian/Ubuntu: `libvkd3d-shader1`）
   - `spirv-cross` 可执行文件（发行版包或从 [KhronosGroup/SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross) 源码编译）
-- **Python 3 与依赖库**：`python3`、`UnityPy`、`lz4`（例如 `pip install UnityPy lz4`）
-- **C# 编译环境（二选一，用于编译 `LinuxQrFix.dll`）**：
-  - `.NET SDK`（`dotnet`，自动使用其 SDK 自带的 `Roslyn/bincore/csc.dll`，无需联网拉取 NuGet 包）
+
+#### C. 源码编译依赖（仅自行 `make` 编译需要，使用 Release 预编译包可跳过）
+- **C 编译工具**：`gcc`、`make`
+- **vkd3d 开发头文件**：`libvkd3d-shader` 开发包（如 Fedora: `vkd3d-devel` / `libvkd3d-shader-devel`；Debian/Ubuntu: `libvkd3d-shader-dev`）
+- **C# 编译器（二选一，用于编译 `LinuxQrFix.dll`）**：
+  - `.NET SDK`（`dotnet`，自动调用 SDK 内置的 `Roslyn/bincore/csc.dll`，无需联网拉取 NuGet 包）
   - 或 Mono C# 编译器（`mcs`）
-- **游戏运行时动态库**：
-  - `curl` (`/usr/bin/curl`)
-  - `zlib` (`libz.so.1`)
-  - `pulseaudio-libs` (`libpulse-simple.so.0`)
-  - `libvpx`（运行时依次尝试加载 `libvpx.so.9` / `.10` / `.8` / `.7` / `.so`）
-  - OpenGL (`libGL.so.1`)
 
 ### 2. 需要自备的外部游戏/运行时文件
 
@@ -231,6 +234,7 @@ cd /path/to/SDGB
 ```
 
 启动游戏。常见运行日志路径如下：
+- **Unity 引擎与 OpenGL/Shader 日志**：`~/.config/unity3d/sega-interactive/Sinmai/Player.log`
 - **标准输出总日志**：`/tmp/sinmai_stdout.log`
 - **MelonLoader / Mod 日志**：`<GAME_DIR>/MelonLoader/Latest.log`
 - **AMDaemon / 网络 / 二维码 Stub 日志**：`/tmp/amd_stub.log`

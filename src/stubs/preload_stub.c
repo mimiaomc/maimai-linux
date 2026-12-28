@@ -11,6 +11,9 @@
 #include <signal.h>
 #include <ucontext.h>
 #include <fcntl.h>
+#include <time.h>
+#include <sys/stat.h>
+#include <pthread.h>
 
 static void preload_log(const char *fmt, ...) {
     FILE *f = fopen("/tmp/preload_stub.log", "a");
@@ -279,6 +282,9 @@ typedef void* (*mono_assembly_get_object_t)(void *domain, void *assembly);
 typedef void* (*mono_object_to_string_t)(void *obj, void **exc);
 typedef char* (*mono_string_to_utf8_t)(void *mono_str);
 typedef void* (*mono_string_new_t)(void *domain, const char *text);
+typedef void* (*mono_class_vtable_t)(void *domain, void *klass);
+typedef void* (*mono_class_get_field_from_name_t)(void *klass, const char *name);
+typedef void (*mono_field_static_set_value_t)(void *vtable, void *field, void *value);
 
 static void *g_mono = NULL;
 static mono_domain_get_t g_mono_domain_get = NULL;
@@ -323,6 +329,220 @@ static void* melon_get_managed_directory(void) {
         return g_mono_string_new(g_mono_domain_get(), managed_path);
     }
     return g_mono_string_new(g_mono_domain_get(), "Sinmai_Data/Managed");
+}
+
+/* =========================================================================
+ * MelonLoader v0.6.5+ / v0.7.x BootstrapLibrary Native Callbacks
+ * ========================================================================= */
+static pthread_mutex_t g_ml_log_mutex = PTHREAD_MUTEX_INITIALIZER;
+static FILE *g_ml_latest_log = NULL;
+
+static void ml_init_latest_log(void) {
+    pthread_mutex_lock(&g_ml_log_mutex);
+    if (!g_ml_latest_log) {
+        mkdir("MelonLoader", 0755);
+        mkdir("MelonLoader/Logs", 0755);
+        g_ml_latest_log = fopen("MelonLoader/Latest.log", "w");
+    }
+    pthread_mutex_unlock(&g_ml_log_mutex);
+}
+
+static char* utf16_to_utf8_alloc(const uint16_t *src, int32_t len) {
+    if (!src || len <= 0) {
+        char *empty = (char *)malloc(1);
+        if (empty) empty[0] = '\0';
+        return empty;
+    }
+    size_t cap = (size_t)len * 3 + 4;
+    char *dst = (char *)malloc(cap);
+    if (!dst) return NULL;
+    size_t j = 0;
+    for (int32_t i = 0; i < len; i++) {
+        uint32_t cp = src[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && (i + 1) < len) {
+            uint32_t low = src[i + 1];
+            if (low >= 0xDC00 && low <= 0xDFFF) {
+                cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
+                i++;
+            }
+        }
+        if (cp < 0x80) {
+            dst[j++] = (char)cp;
+        } else if (cp < 0x800) {
+            dst[j++] = (char)(0xC0 | (cp >> 6));
+            dst[j++] = (char)(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            dst[j++] = (char)(0xE0 | (cp >> 12));
+            dst[j++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            dst[j++] = (char)(0x80 | (cp & 0x3F));
+        } else {
+            dst[j++] = (char)(0xF0 | (cp >> 18));
+            dst[j++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            dst[j++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            dst[j++] = (char)(0x80 | (cp & 0x3F));
+        }
+    }
+    dst[j] = '\0';
+    return dst;
+}
+
+static uint16_t* utf8_to_utf16_alloc(const char *s) {
+    if (!s) return NULL;
+    size_t n = strlen(s);
+    uint16_t *out = (uint16_t *)malloc((n + 1) * sizeof(uint16_t));
+    if (!out) return NULL;
+    size_t j = 0;
+    for (size_t i = 0; i < n; ) {
+        uint8_t c = (uint8_t)s[i];
+        uint32_t cp = 0;
+        if (c < 0x80) {
+            cp = c;
+            i += 1;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < n) {
+            cp = ((uint32_t)(c & 0x1F) << 6) | ((uint8_t)s[i + 1] & 0x3F);
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < n) {
+            cp = ((uint32_t)(c & 0x0F) << 12) | (((uint8_t)s[i + 1] & 0x3F) << 6) | ((uint8_t)s[i + 2] & 0x3F);
+            i += 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < n) {
+            cp = ((uint32_t)(c & 0x07) << 18) | (((uint8_t)s[i + 1] & 0x3F) << 12) |
+                 (((uint8_t)s[i + 2] & 0x3F) << 6) | ((uint8_t)s[i + 3] & 0x3F);
+            i += 4;
+            if (cp >= 0x10000) {
+                cp -= 0x10000;
+                out[j++] = (uint16_t)(0xD800 | (cp >> 10));
+                out[j++] = (uint16_t)(0xDC00 | (cp & 0x3FF));
+                continue;
+            }
+        } else {
+            cp = c;
+            i += 1;
+        }
+        out[j++] = (uint16_t)cp;
+    }
+    out[j] = 0;
+    return out;
+}
+
+static void ml_format_timestamp(char *buf, size_t sz) {
+    struct timespec ts;
+    struct tm tm_now;
+    if (clock_gettime(CLOCK_REALTIME, &ts) == 0 && localtime_r(&ts.tv_sec, &tm_now)) {
+        snprintf(buf, sz, "%02d:%02d:%02d.%03ld",
+                 tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec, ts.tv_nsec / 1000000L);
+    } else {
+        snprintf(buf, sz, "00:00:00.000");
+    }
+}
+
+static void ml_write_spacer(void) {
+    pthread_mutex_lock(&g_ml_log_mutex);
+    if (g_ml_latest_log) {
+        fputc('\n', g_ml_latest_log);
+        fflush(g_ml_latest_log);
+    }
+    fputc('\n', stdout);
+    fflush(stdout);
+    pthread_mutex_unlock(&g_ml_log_mutex);
+}
+
+static void ml_write_formatted(const char *section, const char *level, const char *text) {
+    char ts[24];
+    ml_format_timestamp(ts, sizeof(ts));
+    pthread_mutex_lock(&g_ml_log_mutex);
+    FILE *targets[2] = { g_ml_latest_log, stdout };
+    for (int i = 0; i < 2; i++) {
+        FILE *out = targets[i];
+        if (!out) continue;
+        if (section && section[0] && level && level[0]) {
+            fprintf(out, "[%s] [%s] [%s] %s\n", ts, section, level, text ? text : "");
+        } else if (section && section[0]) {
+            fprintf(out, "[%s] [%s] %s\n", ts, section, text ? text : "");
+        } else if (level && level[0]) {
+            fprintf(out, "[%s] [%s] %s\n", ts, level, text ? text : "");
+        } else {
+            fprintf(out, "[%s] %s\n", ts, text ? text : "");
+        }
+        fflush(out);
+    }
+    pthread_mutex_unlock(&g_ml_log_mutex);
+}
+
+void NativeHookAttach(void **target, void *detour) {
+    melon_native_hook_attach(target, detour);
+}
+
+void NativeHookDetach(void **target, void *detour) {
+    melon_native_hook_detach(target, detour);
+}
+
+void LogMsg(const uint32_t *msg_color, const uint16_t *msg, int32_t msg_len,
+            const uint32_t *sec_color, const uint16_t *sec, int32_t sec_len,
+            const uint16_t *stripped, int32_t stripped_len) {
+    (void)msg_color;
+    (void)sec_color;
+    if (!msg && !stripped && !sec) {
+        ml_write_spacer();
+        return;
+    }
+    const uint16_t *body_u16 = stripped ? stripped : msg;
+    int32_t body_len = stripped ? stripped_len : msg_len;
+    char *sec_u8 = (sec && sec_len > 0) ? utf16_to_utf8_alloc(sec, sec_len) : NULL;
+    char *body_u8 = utf16_to_utf8_alloc(body_u16, body_len);
+    ml_write_formatted(sec_u8, NULL, body_u8);
+    free(sec_u8);
+    free(body_u8);
+}
+
+void LogError(const uint16_t *msg, int32_t msg_len,
+              const uint16_t *sec, int32_t sec_len, uint8_t warning) {
+    char *sec_u8 = (sec && sec_len > 0) ? utf16_to_utf8_alloc(sec, sec_len) : NULL;
+    char *msg_u8 = utf16_to_utf8_alloc(msg, msg_len);
+    ml_write_formatted(sec_u8, warning ? "Warning" : "Error", msg_u8);
+    free(sec_u8);
+    free(msg_u8);
+}
+
+void LogMelonInfo(const uint32_t *name_color, const uint16_t *name, int32_t name_len,
+                  const uint16_t *info, int32_t info_len) {
+    (void)name_color;
+    char *name_u8 = utf16_to_utf8_alloc(name, name_len);
+    char *info_u8 = utf16_to_utf8_alloc(info, info_len);
+    size_t combined_len = (name_u8 ? strlen(name_u8) : 0) + (info_u8 ? strlen(info_u8) : 0) + 4;
+    char *combined = (char *)malloc(combined_len);
+    if (combined) {
+        snprintf(combined, combined_len, "%s %s", name_u8 ? name_u8 : "", info_u8 ? info_u8 : "");
+        ml_write_formatted(NULL, NULL, combined);
+        free(combined);
+    }
+    free(name_u8);
+    free(info_u8);
+}
+
+void MonoInstallHooks(void) {
+    melon_install_hooks();
+}
+
+void* MonoGetDomainPtr(void) {
+    return melon_get_root_domain_ptr();
+}
+
+void* MonoGetRuntimeHandle(void) {
+    return g_mono;
+}
+
+uint8_t IsConsoleOpen(void) {
+    return 0;
+}
+
+void GetLoaderConfig(void **p_cfg) {
+    if (p_cfg && *p_cfg) {
+        char cwd[1024];
+        if (getcwd(cwd, sizeof(cwd))) {
+            /* CoreConfig.BaseDirectory is always field 0 (UTF-16LE string pointer) */
+            ((uint16_t **)(*p_cfg))[0] = utf8_to_utf16_alloc(cwd);
+        }
+    }
 }
 
 
@@ -434,7 +654,7 @@ void datasec_preload(void) {
         }
     }
 
-    // 2. Register MelonLoader native internal calls
+    // 2. Register MelonLoader native internal calls (both v0.6.4 and v0.6.5+/v0.7.x)
     if (mono_add_internal_call) {
         printf("[PreLoad] Registering MelonLoader internal calls...\n");
         mono_add_internal_call("MelonLoader.MelonUtils::IsGame32Bit", (const void*)melon_is_game_32bit);
@@ -443,16 +663,27 @@ void datasec_preload(void) {
         mono_add_internal_call("MelonLoader.MonoInternals.MonoLibrary::GetLibPtr", (const void*)melon_get_lib_ptr);
         mono_add_internal_call("MelonLoader.MonoInternals.MonoLibrary::GetRootDomainPtr", (const void*)melon_get_root_domain_ptr);
         mono_add_internal_call("MelonLoader.MonoInternals.MonoLibrary::CastManagedAssemblyPtr", (const void*)melon_cast_managed_assembly_ptr);
+        mono_add_internal_call("MelonLoader.Utils.MonoLibrary::CastManagedAssemblyPtr", (const void*)melon_cast_managed_assembly_ptr);
         mono_add_internal_call("MelonLoader.MonoInternals.ResolveInternals.AssemblyManager::InstallHooks", (const void*)melon_install_hooks);
         mono_add_internal_call("MelonLoader.Support.Preload::GetManagedDirectory", (const void*)melon_get_managed_directory);
     }
 
-    // 3. Preload support assemblies
+    // 3. Preload support assemblies (optional files missing on v0.6.4 are safely ignored)
     printf("[PreLoad] Preloading MelonLoader dependencies...\n");
-    mono_domain_assembly_open(domain, "MelonLoader/net35/0Harmony.dll");
-    mono_domain_assembly_open(domain, "MelonLoader/net35/MonoMod.Utils.dll");
-    mono_domain_assembly_open(domain, "MelonLoader/net35/MonoMod.RuntimeDetour.dll");
-    mono_domain_assembly_open(domain, "MelonLoader/net35/Tomlet.dll");
+    const char *preload_deps[] = {
+        "MelonLoader/net35/MonoMod.ILHelpers.dll",
+        "MelonLoader/net35/MonoMod.Backports.dll",
+        "MelonLoader/net35/MonoMod.Utils.dll",
+        "MelonLoader/net35/MonoMod.RuntimeDetour.dll",
+        "MelonLoader/net35/0Harmony.dll",
+        "MelonLoader/net35/Tomlet.dll",
+        "MelonLoader/net35/ValueTupleBridge.dll",
+        "MelonLoader/net35/bHapticsLib.dll",
+        NULL
+    };
+    for (int i = 0; preload_deps[i]; i++) {
+        mono_domain_assembly_open(domain, preload_deps[i]);
+    }
 
     // 4. Open MelonLoader/net35/MelonLoader.dll
     void *melon_assembly = mono_domain_assembly_open(domain, "MelonLoader/net35/MelonLoader.dll");
@@ -477,6 +708,121 @@ void datasec_preload(void) {
         return;
     }
 
+    // 5. Check for MelonLoader v0.6.5+ / v0.7.x BootstrapInterop first
+    void *bi_class = mono_class_from_name(melon_image, "MelonLoader.InternalUtils", "BootstrapInterop");
+    if (bi_class && mono_runtime_invoke) {
+        printf("[PreLoad] Detected MelonLoader v0.6.5+/v0.7.x (BootstrapInterop @ %p)\n", bi_class);
+
+        void *get_lib_method = mono_class_get_method_from_name(bi_class, "get_Library", 0);
+        if (get_lib_method) {
+            void *check_exc = NULL;
+            void *existing_lib = mono_runtime_invoke(get_lib_method, NULL, NULL, &check_exc);
+            if (!check_exc && existing_lib) {
+                printf("[PreLoad] MelonLoader already initialized by external native bootstrap; skipping.\n");
+                return;
+            }
+        }
+
+        ml_init_latest_log();
+
+        Dl_info self_info;
+        void *self_handle = NULL;
+        if (dladdr((const void *)datasec_preload, &self_info) && self_info.dli_fname) {
+            self_handle = dlopen(self_info.dli_fname, RTLD_NOW | RTLD_LOCAL);
+        }
+        if (!self_handle) {
+            self_handle = dlopen("libPreLoad.so", RTLD_NOW | RTLD_LOCAL);
+        }
+        if (!self_handle) {
+            self_handle = dlopen(NULL, RTLD_LAZY);
+        }
+        printf("[PreLoad] Bootstrap self handle = %p (%s)\n",
+               self_handle, (self_info.dli_fname ? self_info.dli_fname : "default"));
+
+        void *bi_init = mono_class_get_method_from_name(bi_class, "Initialize", 1);
+        void *bi_start = mono_class_get_method_from_name(bi_class, "Start", 0);
+        void *exc = NULL;
+
+        if (bi_init) {
+            printf("[PreLoad] Invoking BootstrapInterop.Initialize()...\n");
+            void *init_args[1] = { &self_handle };
+            void *ret_str = mono_runtime_invoke(bi_init, NULL, init_args, &exc);
+            if (exc && mono_object_to_string && mono_string_to_utf8) {
+                char *msg = mono_string_to_utf8(mono_object_to_string(exc, NULL));
+                printf("[PreLoad] BootstrapInterop.Initialize() threw exception: %s\n", msg ? msg : "unknown");
+                exc = NULL;
+            } else if (ret_str && mono_string_to_utf8) {
+                char *err = mono_string_to_utf8(ret_str);
+                printf("[PreLoad] BootstrapInterop.Initialize() returned error: %s\n", err ? err : "unknown");
+            } else {
+                printf("[PreLoad] BootstrapInterop.Initialize() succeeded!\n");
+            }
+        }
+        log_unity_class_parents(mono, "after_Initialize");
+
+        /* Ensure DisableStartScreen = true via managed property setter (offset-independent) */
+        void *cfg_cls = mono_class_from_name(melon_image, "MelonLoader", "LoaderConfig");
+        if (cfg_cls) {
+            void *get_cur = mono_class_get_method_from_name(cfg_cls, "get_Current", 0);
+            void *get_ldr = mono_class_get_method_from_name(cfg_cls, "get_Loader", 0);
+            if (get_cur && get_ldr) {
+                void *e2 = NULL;
+                void *cur_cfg = mono_runtime_invoke(get_cur, NULL, NULL, &e2);
+                if (!e2 && cur_cfg) {
+                    void *core_cfg = mono_runtime_invoke(get_ldr, cur_cfg, NULL, &e2);
+                    if (!e2 && core_cfg) {
+                        void *core_cfg_cls = mono_class_from_name(melon_image, "", "CoreConfig");
+                        if (!core_cfg_cls) {
+                            /* Nested type: look up via MonoObject's MonoVTable -> MonoClass */
+                            void *vt = *(void **)core_cfg;
+                            if (vt) core_cfg_cls = *(void **)vt;
+                        }
+                        if (core_cfg_cls) {
+                            void *set_dss = mono_class_get_method_from_name(core_cfg_cls, "set_DisableStartScreen", 1);
+                            if (set_dss) {
+                                uint8_t one = 1;
+                                void *dss_args[1] = { &one };
+                                mono_runtime_invoke(set_dss, core_cfg, dss_args, &e2);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /* Prevent MonoCoreEntrypoint from invoking Core.Start() a second time */
+        mono_class_vtable_t mono_class_vtable = (mono_class_vtable_t)dlsym(mono, "mono_class_vtable");
+        mono_class_get_field_from_name_t mono_class_get_field_from_name =
+            (mono_class_get_field_from_name_t)dlsym(mono, "mono_class_get_field_from_name");
+        mono_field_static_set_value_t mono_field_static_set_value =
+            (mono_field_static_set_value_t)dlsym(mono, "mono_field_static_set_value");
+        void *ep_cls = mono_class_from_name(melon_image, "MelonLoader.InternalUtils", "MonoCoreEntrypoint");
+        if (ep_cls && mono_class_vtable && mono_class_get_field_from_name && mono_field_static_set_value) {
+            void *ep_vt = mono_class_vtable(domain, ep_cls);
+            void *ep_fld = mono_class_get_field_from_name(ep_cls, "_monoCoreStartEntrypointAlreadyCalled");
+            if (ep_vt && ep_fld) {
+                uint8_t already = 1;
+                mono_field_static_set_value(ep_vt, ep_fld, &already);
+            }
+        }
+
+        if (bi_start) {
+            printf("[PreLoad] Invoking BootstrapInterop.Start()...\n");
+            mono_runtime_invoke(bi_start, NULL, NULL, &exc);
+            if (exc && mono_object_to_string && mono_string_to_utf8) {
+                char *msg = mono_string_to_utf8(mono_object_to_string(exc, NULL));
+                printf("[PreLoad] BootstrapInterop.Start() threw exception: %s\n", msg ? msg : "unknown");
+                exc = NULL;
+            } else {
+                printf("[PreLoad] BootstrapInterop.Start() succeeded!\n");
+            }
+        }
+
+        printf("[PreLoad] MelonLoader native bootstrap completed.\n");
+        return;
+    }
+
+    // 6. Legacy MelonLoader v0.6.4 bootstrap path
     void *core_class = mono_class_from_name(melon_image, "MelonLoader", "Core");
     if (!core_class) {
         printf("[PreLoad] Failed to locate class MelonLoader.Core!\n");

@@ -101,8 +101,8 @@ maimai-linux/
    Linux 原生 Mono（`libmonobdwgc-2.0.so`）仅将 `.dll` 作为纯数据加载，不会执行内嵌的 Windows PE 自解密入口代码。请确保 `<GAME_DIR>/Sinmai_Data/Managed/` 下的 **`Assembly-CSharp.dll` 与 `ChimeLib.NET.dll` 均为已解密的明文 IL 版本**（Windows 下未解密的 `ChimeLib.NET.dll` 可自解密运行，因此部分整合包仅处理了 `Assembly-CSharp.dll`；若 Linux 启动后 `Player.log` 报错 `BadImageFormatException: Invalid method header format 0`，说明对应 DLL 仍处于加密状态，可参考 [Momoko-Ayase/Senbei](https://github.com/Momoko-Ayase/Senbei)）。
 2. **Unity `2018.4.7f1` Linux Playback Support**
    可直接在安装时传 `--download-unity` 让脚本自动从 Unity 官方 CDN 下载、校验并提取（约 264 MiB，缓存到 `~/.cache/maimai-linux`）；也可手动自备 `Variations/linux64_withgfx_nondevelopment_mono` 目录（包含 `LinuxPlayer`、`Data/Plugins/x86_64/ScreenSelector.so`、`Data/MonoBleedingEdge/x86_64/libmonobdwgc-2.0.so`、`libMonoPosixHelper.so`、`Data/Resources/unity default resources` 等）。
-3. **MelonLoader `v0.6.4`（包含 `MelonLoader/net35/` 等托管运行库）**
-   将 `MelonLoader/` 目录放入 `<GAME_DIR>/MelonLoader/`，并将你需要的其他 Mod（如 `AquaMai.dll` 等）放入 `<GAME_DIR>/Mods/`。注意当前 `libPreLoad.so` 严格对接 **`v0.6.4`**，不兼容 `v0.6.5+` / `v0.7.x`（若日志中 `Core.Initialize()` 或 `MelonFolderHandler` 抛出 `NullReferenceException`，请换回 `v0.6.4`）。
+3. **MelonLoader `v0.6.4` ~ `v0.7.x`（包含 `MelonLoader/net35/` 与 `MelonLoader/Dependencies/`）**
+   将 `MelonLoader/` 目录放入 `<GAME_DIR>/MelonLoader/`，并将你需要的其他 Mod（如 `AquaMai.dll` 等）放入 `<GAME_DIR>/Mods/`（`libPreLoad.so` 会自动识别 `v0.6.4` 与 `v0.6.5+` / `v0.7.x` 引导接口，直接从 Windows 游戏目录拷过来的 `MelonLoader/` 也可即插即用）。
 4. **中文字体（可选但强烈建议）**
    如游戏内缺字，可将 `NotoSansCJK-Regular.ttc` 放到 `<GAME_DIR>/Fonts/NotoSansCJK-Regular.ttc`，由 `libv4l2_filter.so` 自动挂载扫描。
 

@@ -21,8 +21,11 @@ static int stub_log(const char *fmt, ...) {
 #include <pthread.h>
 #include <poll.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
+#include <dirent.h>
 #include <errno.h>
 #include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
@@ -464,6 +467,7 @@ static uint32_t game_cost_for_index(int32_t index) {
 static uint16_t u16_ip[64] = u"192.168.0.100";
 static uint16_t u16_mask[64] = u"255.255.255.0";
 static uint16_t u16_gw[64] = u"192.168.0.1";
+static uint16_t u16_location_addr[64] = u"192.168.0.0";
 static uint16_t u16_dns1[64] = u"223.5.5.5";
 static uint16_t u16_dns2[64] = u"8.8.8.8";
 static uint16_t u16_gameid[16] = u"SDGB";
@@ -476,6 +480,8 @@ static uint16_t u16_option_dir[32] = u"option";
 static uint16_t u16_empty[2] = u"";
 
 static char g_real_ip[64] = "192.168.0.100";
+static char g_real_mask[64] = "255.255.255.0";
+static char g_location_addr_str[64] = "192.168.0.0";
 
 /* ---- ALL.Net Server & Cabinet Configuration + Auth Client ---- */
 static uint64_t g_keychip_id_handle = 1;
@@ -489,13 +495,17 @@ static char g_short_keychip_str[32] = "A63E01E0000";
 static char g_board_str[32] = "A63E-01E00000000";
 static char g_short_board_str[32] = "A63E01E0000";
 static char g_game_id_str[16] = "SDGB";
-static char g_title_ver_str[16] = "1.55";
-static uint32_t g_app_version_u32 = (1u << 16) | (55u << 8) | 0u;
+static char g_title_ver_str[16] = "1.60";
+static uint32_t g_app_version_u32 = (1u << 16) | (60u << 8) | 0u;
 static int32_t g_region_code = 2; /* 1=Japan, 2=China, 3=Export */
 static int g_ssl_verify = 0;
 static int g_net_timeout_sec = 5;
+static int g_dipsw1 = 1; /* 1=Server (Master), 0=Client (Slave), matching segatools [gpio] dipsw1 */
+static char g_lan_ip_cfg[64] = "auto";
+static char g_subnet_cfg[64] = "auto";
+static char g_subnet_mask_cfg[64] = "auto";
 
-static int g_net_initialized = 0;
+static pthread_once_t g_net_once = PTHREAD_ONCE_INIT;
 static volatile int g_auth_in_progress = 0;
 static volatile int g_auth_good = 0;
 static volatile int g_wan_available = 0;
@@ -1332,6 +1342,190 @@ static void start_allnet_auth_async(void) {
     pthread_attr_destroy(&attr);
 }
 
+static int is_virtual_ifname(const char *name) {
+    if (!name || !*name) return 1;
+    static const char *const prefixes[] = {
+        "lo", "tun", "tap", "utun", "docker", "virbr", "veth", "br-",
+        "cni", "flannel", "calico", "wg", "tailscale", "zt", "ham",
+        "vmnet", "vboxnet", "podman", NULL
+    };
+    for (int i = 0; prefixes[i]; i++) {
+        size_t plen = strlen(prefixes[i]);
+        if (strncmp(name, prefixes[i], plen) == 0) return 1;
+    }
+    return 0;
+}
+
+static int is_rfc1918_ipv4(uint32_t ip_h) {
+    if ((ip_h & 0xFF000000u) == 0x0A000000u) return 1; /* 10.0.0.0/8 */
+    if ((ip_h & 0xFFF00000u) == 0xAC100000u) return 1; /* 172.16.0.0/12 */
+    if ((ip_h & 0xFFFF0000u) == 0xC0A80000u) return 1; /* 192.168.0.0/16 */
+    return 0;
+}
+
+static int parse_subnet_spec(const char *spec, uint32_t *out_net_h, uint32_t *out_mask_h, int *out_has_mask) {
+    if (!spec || !*spec || strcasecmp(spec, "auto") == 0) return 0;
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%s", spec);
+    char *slash = strchr(buf, '/');
+    int has_mask = 0;
+    uint32_t mask_h = 0xFFFFFF00u;
+    if (slash) {
+        *slash = '\0';
+        char *end = NULL;
+        long plen = strtol(slash + 1, &end, 10);
+        if (!end || *end != '\0' || plen < 0 || plen > 32) return 0;
+        mask_h = (plen == 0) ? 0u : (0xFFFFFFFFu << (32 - (int)plen));
+        has_mask = 1;
+    }
+    struct in_addr ina;
+    if (inet_pton(AF_INET, trim_ascii(buf), &ina) != 1) return 0;
+    uint32_t ip_h = ntohl(ina.s_addr);
+    if (!has_mask) {
+        if ((ip_h & 0x00FFFFFFu) == 0) mask_h = 0xFF000000u;
+        else if ((ip_h & 0x0000FFFFu) == 0 && !is_rfc1918_ipv4(ip_h | 0x0101u)) mask_h = 0xFFFF0000u;
+        else mask_h = 0xFFFFFF00u;
+    }
+    *out_net_h = ip_h & mask_h;
+    *out_mask_h = mask_h;
+    *out_has_mask = has_mask;
+    return 1;
+}
+
+static void apply_resolved_ipv4(uint32_t ip_h, uint32_t mask_h, const char *source_tag) {
+    struct in_addr a_ip, a_mask, a_net, a_gw;
+    if (mask_h == 0) mask_h = 0xFFFFFF00u;
+    if (g_subnet_mask_cfg[0] && strcasecmp(g_subnet_mask_cfg, "auto") != 0) {
+        struct in_addr custom_mask;
+        if (inet_pton(AF_INET, g_subnet_mask_cfg, &custom_mask) == 1 && custom_mask.s_addr != 0) {
+            mask_h = ntohl(custom_mask.s_addr);
+        }
+    }
+    uint32_t net_h = ip_h & mask_h;
+    uint32_t host_mask = ~mask_h;
+    uint32_t gw_h = (host_mask >= 3) ? (net_h | 1u) : ip_h;
+    if (gw_h == ip_h && host_mask >= 3) gw_h = net_h | 2u;
+
+    a_ip.s_addr = htonl(ip_h);
+    a_mask.s_addr = htonl(mask_h);
+    a_net.s_addr = htonl(net_h);
+    a_gw.s_addr = htonl(gw_h);
+
+    char gw_str[INET_ADDRSTRLEN] = "192.168.0.1";
+    inet_ntop(AF_INET, &a_ip, g_real_ip, sizeof(g_real_ip));
+    inet_ntop(AF_INET, &a_mask, g_real_mask, sizeof(g_real_mask));
+    inet_ntop(AF_INET, &a_net, g_location_addr_str, sizeof(g_location_addr_str));
+    inet_ntop(AF_INET, &a_gw, gw_str, sizeof(gw_str));
+
+    utf8_to_u16(g_real_ip, u16_ip, 64);
+    utf8_to_u16(g_real_mask, u16_mask, 64);
+    utf8_to_u16(g_location_addr_str, u16_location_addr, 64);
+    utf8_to_u16(gw_str, u16_gw, 64);
+
+    stub_log("[LinuxStub:amdaemon_api] LAN IP resolved (%s): ip=%s mask=%s subnet=%s gw=%s dipsw1=%d(%s)\n",
+             source_tag ? source_tag : "auto", g_real_ip, g_real_mask, g_location_addr_str, gw_str,
+             g_dipsw1, g_dipsw1 ? "Server" : "Client");
+}
+
+static void resolve_lan_network(void) {
+    uint32_t target_net_h = 0, target_mask_h = 0xFFFFFF00u;
+    int target_has_explicit_mask = 0;
+    int has_subnet_filter = parse_subnet_spec(g_subnet_cfg, &target_net_h, &target_mask_h, &target_has_explicit_mask);
+
+    struct in_addr explicit_ip;
+    int has_explicit_ip = (g_lan_ip_cfg[0] && strcasecmp(g_lan_ip_cfg, "auto") != 0 &&
+                           inet_pton(AF_INET, g_lan_ip_cfg, &explicit_ip) == 1);
+    int has_explicit_ifname = (!has_explicit_ip && g_lan_ip_cfg[0] && strcasecmp(g_lan_ip_cfg, "auto") != 0);
+
+    struct ifaddrs *ifaddr = NULL;
+    if (getifaddrs(&ifaddr) == -1) ifaddr = NULL;
+
+    if (has_explicit_ip) {
+        uint32_t ip_h = ntohl(explicit_ip.s_addr);
+        uint32_t mask_h = has_subnet_filter ? target_mask_h : 0xFFFFFF00u;
+        for (struct ifaddrs *ifa = ifaddr; ifa; ifa = ifa->ifa_next) {
+            if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+            uint32_t cur_ip = ntohl(((struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr);
+            if (cur_ip == ip_h && ifa->ifa_netmask) {
+                mask_h = ntohl(((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr.s_addr);
+                break;
+            }
+        }
+        if (ifaddr) freeifaddrs(ifaddr);
+        apply_resolved_ipv4(ip_h, mask_h, "lan_ip");
+        return;
+    }
+
+    int best_score = -1;
+    uint32_t best_ip_h = 0;
+    uint32_t best_mask_h = 0xFFFFFF00u;
+    char best_ifname[64] = "";
+
+    for (struct ifaddrs *ifa = ifaddr; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+        if (!(ifa->ifa_flags & IFF_UP)) continue;
+        if (ifa->ifa_flags & IFF_LOOPBACK) continue;
+
+        uint32_t ip_h = ntohl(((struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr);
+        if (ip_h == 0 || (ip_h >> 24) == 127) continue;
+
+        uint32_t mask_h = 0xFFFFFF00u;
+        if (ifa->ifa_netmask) {
+            uint32_t m = ntohl(((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr.s_addr);
+            if (m != 0) mask_h = m;
+        }
+
+        if (has_explicit_ifname) {
+            if (strcmp(ifa->ifa_name, g_lan_ip_cfg) == 0) {
+                best_score = 1000;
+                best_ip_h = ip_h;
+                best_mask_h = mask_h;
+                snprintf(best_ifname, sizeof(best_ifname), "%s", ifa->ifa_name);
+                break;
+            }
+            continue;
+        }
+
+        if (has_subnet_filter) {
+            uint32_t check_mask = target_has_explicit_mask ? target_mask_h : mask_h;
+            if ((ip_h & check_mask) != (target_net_h & check_mask) &&
+                (ip_h & target_mask_h) != (target_net_h & target_mask_h)) {
+                continue;
+            }
+        }
+
+        int is_virt = is_virtual_ifname(ifa->ifa_name) || ((ifa->ifa_flags & IFF_POINTOPOINT) != 0);
+        int is_link_local = ((ip_h & 0xFFFF0000u) == 0xA9FE0000u); /* 169.254.0.0/16 */
+        int score = 0;
+        if (!is_virt && !is_link_local && is_rfc1918_ipv4(ip_h)) score = 100;
+        else if (!is_virt && !is_link_local) score = 80;
+        else if (!(ifa->ifa_flags & IFF_POINTOPOINT) && !is_link_local) score = 40;
+        else if (!is_link_local) score = 20;
+        else score = 5;
+
+        if (score > best_score) {
+            best_score = score;
+            best_ip_h = ip_h;
+            best_mask_h = mask_h;
+            snprintf(best_ifname, sizeof(best_ifname), "%s", ifa->ifa_name);
+        }
+    }
+
+    if (ifaddr) freeifaddrs(ifaddr);
+
+    if (best_score >= 0) {
+        apply_resolved_ipv4(best_ip_h, best_mask_h, best_ifname);
+    } else if (has_subnet_filter) {
+        /* Virtual netenv fallback on the requested subnet when no local NIC matches */
+        uint32_t sim_ip_h = (target_net_h & target_mask_h) | (100u & ~target_mask_h);
+        if (sim_ip_h == target_net_h) sim_ip_h = target_net_h | 1u;
+        apply_resolved_ipv4(sim_ip_h, target_mask_h, "virtual-subnet");
+    } else {
+        /* Offline virtual netenv fallback */
+        apply_resolved_ipv4((192u << 24) | (168u << 16) | 100u, 0xFFFFFF00u, "virtual-default");
+    }
+}
+
 static void save_net_config(void) {
     if (g_net_config_path[0] == '\0') {
         resolve_exe_dir_file(g_net_config_path, sizeof(g_net_config_path), "net_config.ini");
@@ -1347,18 +1541,20 @@ static void save_net_config(void) {
         "game_id = %s\n"
         "title_ver = %s\n"
         "region_code = %d\n"
+        "dipsw1 = %d\n"
+        "subnet = %s\n"
+        "lan_ip = %s\n"
+        "subnet_mask = %s\n"
         "ssl_verify = %s\n"
         "timeout_sec = %d\n",
         g_net_server, g_net_protocol, g_keychip_str, g_board_str,
         g_game_id_str, g_title_ver_str, g_region_code,
+        g_dipsw1, g_subnet_cfg, g_lan_ip_cfg, g_subnet_mask_cfg,
         g_ssl_verify ? "true" : "false", g_net_timeout_sec);
     fclose(f);
 }
 
-static void init_net_system_once(void) {
-    if (__atomic_load_n(&g_net_initialized, __ATOMIC_ACQUIRE)) return;
-    if (__atomic_exchange_n(&g_net_initialized, 1, __ATOMIC_ACQ_REL) != 0) return;
-
+static void init_net_system_impl(void) {
     resolve_exe_dir_file(g_net_config_path, sizeof(g_net_config_path), "net_config.ini");
     FILE *f = fopen(g_net_config_path, "r");
     if (!f) {
@@ -1391,6 +1587,20 @@ static void init_net_system_once(void) {
                 snprintf(g_title_ver_str, sizeof(g_title_ver_str), "%s", v);
             } else if (strcmp(k, "region_code") == 0 && *v) {
                 g_region_code = (int32_t)atoi(v);
+            } else if (strcmp(k, "dipsw1") == 0 && *v) {
+                if (strcmp(v, "0") == 0 || strcasecmp(v, "false") == 0 ||
+                    strcasecmp(v, "client") == 0 || strcasecmp(v, "slave") == 0 ||
+                    strcasecmp(v, "off") == 0 || strcasecmp(v, "no") == 0) {
+                    g_dipsw1 = 0;
+                } else {
+                    g_dipsw1 = 1;
+                }
+            } else if (strcmp(k, "subnet") == 0 && *v) {
+                snprintf(g_subnet_cfg, sizeof(g_subnet_cfg), "%s", v);
+            } else if (strcmp(k, "lan_ip") == 0 && *v) {
+                snprintf(g_lan_ip_cfg, sizeof(g_lan_ip_cfg), "%s", v);
+            } else if (strcmp(k, "subnet_mask") == 0 && *v) {
+                snprintf(g_subnet_mask_cfg, sizeof(g_subnet_mask_cfg), "%s", v);
             } else if (strcmp(k, "ssl_verify") == 0) {
                 g_ssl_verify = (strcasecmp(v, "true") == 0 || strcmp(v, "1") == 0 ||
                                 strcasecmp(v, "yes") == 0 || strcasecmp(v, "on") == 0);
@@ -1410,11 +1620,17 @@ static void init_net_system_once(void) {
     utf8_to_u16(g_board_str, u16_board, 32);
     utf8_to_u16(g_short_board_str, u16_short_board, 32);
 
-    stub_log("[LinuxStub:amdaemon_api] net_config=%s server='%s' proto='%s' keychip='%s'(%s) game=%s ver=%s(0x%08x)\n",
+    resolve_lan_network();
+
+    stub_log("[LinuxStub:amdaemon_api] net_config=%s server='%s' proto='%s' keychip='%s'(%s) game=%s ver=%s(0x%08x) dipsw1=%d\n",
              g_net_config_path, g_net_server, g_net_protocol, g_keychip_str, g_short_keychip_str,
-             g_game_id_str, g_title_ver_str, g_app_version_u32);
+             g_game_id_str, g_title_ver_str, g_app_version_u32, g_dipsw1);
 
     start_allnet_auth_async();
+}
+
+static void init_net_system_once(void) {
+    pthread_once(&g_net_once, init_net_system_impl);
 }
 
 static uint16_t u16_item_ip[16] = u"IP Address";
@@ -1428,44 +1644,8 @@ static uint16_t u16_item_emoney[16] = u"EMoney";
 static uint16_t u16_item_aimepay[16] = u"AimePay";
 static uint16_t u16_item_allnetair[16] = u"AllnetAir";
 
-static int ip_initialized = 0;
-
 static void init_real_ip(void) {
-    if (ip_initialized) return;
-    ip_initialized = 1;
-    struct ifaddrs *ifaddr, *ifa;
-    if (getifaddrs(&ifaddr) == -1) return;
-    for (ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
-        if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET) continue;
-        if (strcmp(ifa->ifa_name, "lo") == 0) continue;
-        struct sockaddr_in *sa = (struct sockaddr_in *)ifa->ifa_addr;
-        char buf[INET_ADDRSTRLEN];
-        if (inet_ntop(AF_INET, &sa->sin_addr, buf, sizeof(buf))) {
-            int i;
-            for (i = 0; buf[i] && i < 60; i++) u16_ip[i] = (uint16_t)buf[i];
-            u16_ip[i] = 0;
-            snprintf(g_real_ip, sizeof(g_real_ip), "%s", buf);
-            char gw_buf[INET_ADDRSTRLEN];
-            strncpy(gw_buf, buf, sizeof(gw_buf));
-            char *last_dot = strrchr(gw_buf, '.');
-            if (last_dot) {
-                strcpy(last_dot, ".1");
-                for (i = 0; gw_buf[i] && i < 60; i++) u16_gw[i] = (uint16_t)gw_buf[i];
-                u16_gw[i] = 0;
-            }
-        }
-        if (ifa->ifa_netmask) {
-            struct sockaddr_in *sm = (struct sockaddr_in *)ifa->ifa_netmask;
-            char mbuf[INET_ADDRSTRLEN];
-            if (inet_ntop(AF_INET, &sm->sin_addr, mbuf, sizeof(mbuf))) {
-                int i;
-                for (i = 0; mbuf[i] && i < 60; i++) u16_mask[i] = (uint16_t)mbuf[i];
-                u16_mask[i] = 0;
-            }
-        }
-        break;
-    }
-    freeifaddrs(ifaddr);
+    init_net_system_once();
 }
 
 int64_t AccessCode_DigitCount_get(void) {
@@ -2469,25 +2649,179 @@ int64_t Apm_startGame(void) {
     return res;
 }
 
-int64_t AppImage_existsOption(void) {
-    static int count = 0;
-    int64_t res = 0;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] AppImage_existsOption() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+static void amd_id_to_ascii(const void *raw, char *out, size_t cap);
+static int64_t AppImage_existsOption_impl(const void *name_u16);
+static int64_t AppImage_findOptionInfo_impl(const void *name_u16);
+static int64_t AppImage_getCreationTime_impl(void);
+static int64_t AppImage_getOptionCount_impl(void);
+static int64_t AppImage_getOptionInfo_impl(int32_t index);
+static int64_t AppImage_makeOptionMountPath_impl(const void *name_u16);
+
+typedef struct {
+    void *address;
+    size_t size;
+    int32_t device;
+} amd_backup_record_t;
+
+#define AMD_MAX_BACKUP_RECORDS 80
+static amd_backup_record_t g_backup_recs[AMD_MAX_BACKUP_RECORDS];
+static int32_t g_backup_status[AMD_MAX_BACKUP_RECORDS];
+static int g_backup_dirty[AMD_MAX_BACKUP_RECORDS];
+static int32_t g_backup_count = 0;
+static int g_backup_is_async = 0;
+static int g_backup_setup_busy = 0;
+static int g_backup_setup_succeeded = 0;
+static uint64_t g_backup_req_done = 0x424B5031ULL;
+static char g_backup_dir_path[PATH_MAX] = "";
+
+typedef struct {
+    char name_ascii[8];
+    uint16_t name_u16[8];
+    uint64_t ctime_sec;
+} amd_option_info_t;
+
+#define AMD_MAX_OPTIONS 128
+static amd_option_info_t g_option_infos[AMD_MAX_OPTIONS];
+static int32_t g_option_count = 0;
+static pthread_once_t g_option_once = PTHREAD_ONCE_INIT;
+static uint16_t u16_app_root_path[PATH_MAX] = {0};
+static uint16_t u16_make_opt_path[256] = {0};
+
+static int cmp_option_info(const void *a, const void *b) {
+    const amd_option_info_t *oa = (const amd_option_info_t *)a;
+    const amd_option_info_t *ob = (const amd_option_info_t *)b;
+    return strcmp(oa->name_ascii, ob->name_ascii);
 }
 
-int64_t AppImage_findOptionInfo(void) {
-    static int count = 0;
-    int64_t res = (int64_t)dummy_struct;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] AppImage_findOptionInfo() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+static void init_option_images_impl(void) {
+    char root_dir[PATH_MAX];
+    root_dir[0] = '\0';
+    ssize_t len = readlink("/proc/self/exe", root_dir, sizeof(root_dir) - 1);
+    if (len > 0) {
+        root_dir[len] = '\0';
+        char *slash = strrchr(root_dir, '/');
+        if (slash) *slash = '\0';
+        else snprintf(root_dir, sizeof(root_dir), ".");
+    } else {
+        if (!getcwd(root_dir, sizeof(root_dir))) snprintf(root_dir, sizeof(root_dir), ".");
+    }
+    utf8_to_u16(root_dir, u16_app_root_path, PATH_MAX);
+
+    char opt_dir[PATH_MAX];
+    size_t rlen = strlen(root_dir);
+    if (rlen + 8 < sizeof(opt_dir)) {
+        memcpy(opt_dir, root_dir, rlen);
+        memcpy(opt_dir + rlen, "/option", 8);
+    } else {
+        snprintf(opt_dir, sizeof(opt_dir), "option");
+    }
+
+    DIR *d = opendir(opt_dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && g_option_count < AMD_MAX_OPTIONS) {
+        if (de->d_name[0] == '.') continue;
+        if (strlen(de->d_name) != 4) continue;
+        if (!isalnum((unsigned char)de->d_name[0]) || !isdigit((unsigned char)de->d_name[1]) ||
+            !isdigit((unsigned char)de->d_name[2]) || !isdigit((unsigned char)de->d_name[3])) {
+            continue;
+        }
+        char sub_path[PATH_MAX];
+        size_t olen = strlen(opt_dir);
+        if (olen + 6 >= sizeof(sub_path)) continue;
+        memcpy(sub_path, opt_dir, olen);
+        sub_path[olen] = '/';
+        memcpy(sub_path + olen + 1, de->d_name, 5);
+        struct stat st;
+        if (stat(sub_path, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+
+        amd_option_info_t *info = &g_option_infos[g_option_count++];
+        snprintf(info->name_ascii, sizeof(info->name_ascii), "%.4s", de->d_name);
+        utf8_to_u16(info->name_ascii, info->name_u16, 8);
+        info->ctime_sec = (st.st_mtime > 0) ? (uint64_t)st.st_mtime : 0;
+    }
+    closedir(d);
+
+    if (g_option_count > 1) {
+        qsort(g_option_infos, (size_t)g_option_count, sizeof(amd_option_info_t), cmp_option_info);
+    }
+    stub_log("[LinuxStub:amdaemon_api] Scanned %s -> %d option package(s)\n", opt_dir, g_option_count);
+}
+
+static void init_option_images_once(void) {
+    pthread_once(&g_option_once, init_option_images_impl);
+}
+
+static void ensure_backup_dir(const char *game_id) {
+    if (g_backup_dir_path[0] != '\0') return;
+    char appdata_root[PATH_MAX];
+    resolve_exe_dir_file(appdata_root, sizeof(appdata_root), "appdata");
+    (void)mkdir(appdata_root, 0755);
+    const char *gid = (game_id && game_id[0]) ? game_id : g_game_id_str;
+    size_t alen = strlen(appdata_root);
+    size_t glen = strlen(gid);
+    if (alen + 1 + glen + 1 <= sizeof(g_backup_dir_path)) {
+        memcpy(g_backup_dir_path, appdata_root, alen);
+        g_backup_dir_path[alen] = '/';
+        memcpy(g_backup_dir_path + alen + 1, gid, glen + 1);
+    } else {
+        snprintf(g_backup_dir_path, sizeof(g_backup_dir_path), "appdata/%s", gid);
+    }
+    (void)mkdir(g_backup_dir_path, 0755);
+}
+
+static int write_backup_record_file(int32_t idx) {
+    if (idx < 0 || idx >= g_backup_count) return 0;
+    if (!g_backup_recs[idx].address || g_backup_recs[idx].size == 0) return 0;
+    ensure_backup_dir(NULL);
+
+    char path[PATH_MAX + 32];
+    char tmp_path[PATH_MAX + 40];
+    snprintf(path, sizeof(path), "%s/record_%d.bin", g_backup_dir_path, idx);
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+
+    FILE *f = fopen(tmp_path, "wb");
+    if (!f) {
+        f = fopen(path, "wb");
+        if (!f) return 0;
+        size_t nw = fwrite(g_backup_recs[idx].address, 1, g_backup_recs[idx].size, f);
+        fclose(f);
+        return (nw == g_backup_recs[idx].size) ? 1 : 0;
+    }
+    size_t nw = fwrite(g_backup_recs[idx].address, 1, g_backup_recs[idx].size, f);
+    fclose(f);
+    if (nw != g_backup_recs[idx].size) {
+        remove(tmp_path);
+        return 0;
+    }
+    if (rename(tmp_path, path) != 0) {
+        remove(tmp_path);
+        return 0;
+    }
+    return 1;
+}
+
+static void flush_dirty_backup_records(void) {
+    for (int32_t i = 0; i < g_backup_count; i++) {
+        if (g_backup_dirty[i]) {
+            g_backup_dirty[i] = 0;
+            int ok = write_backup_record_file(i);
+            stub_log("[LinuxStub:amdaemon_api] Saved Backup record[%d] (%zu bytes) -> %s/record_%d.bin (ok=%d)\n",
+                     i, g_backup_recs[i].size, g_backup_dir_path, i, ok);
+        }
+    }
+}
+
+int64_t AppImage_existsOption(const void *name_u16) {
+    return AppImage_existsOption_impl(name_u16);
+}
+
+int64_t AppImage_findOptionInfo(const void *name_u16) {
+    return AppImage_findOptionInfo_impl(name_u16);
 }
 
 int64_t AppImage_getCreationTime(void) {
-    static int count = 0;
-    int64_t res = (int64_t)dummy_struct;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] AppImage_getCreationTime() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+    return AppImage_getCreationTime_impl();
 }
 
 int64_t AppImage_getCurrentVersion(void) {
@@ -2499,17 +2833,11 @@ int64_t AppImage_getCurrentVersion(void) {
 }
 
 int64_t AppImage_getOptionCount(void) {
-    static int count = 0;
-    int64_t res = 0;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] AppImage_getOptionCount() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+    return AppImage_getOptionCount_impl();
 }
 
-int64_t AppImage_getOptionInfo(void) {
-    static int count = 0;
-    int64_t res = (int64_t)dummy_struct;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] AppImage_getOptionInfo() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+int64_t AppImage_getOptionInfo(int32_t index) {
+    return AppImage_getOptionInfo_impl(index);
 }
 
 int64_t AppImage_getOptionMountRootPath(void) {
@@ -2519,88 +2847,116 @@ int64_t AppImage_getOptionMountRootPath(void) {
     return res;
 }
 
-int64_t AppImage_makeOptionMountPath(void) {
-    static int count = 0;
-    int64_t res = (int64_t)dummy_struct;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] AppImage_makeOptionMountPath() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+int64_t AppImage_makeOptionMountPath(const void *name_u16) {
+    return AppImage_makeOptionMountPath_impl(name_u16);
 }
 
 int64_t Backup_MaxRecordCount_get(void) {
     static int count = 0;
-    int64_t res = 80;
+    int64_t res = AMD_MAX_BACKUP_RECORDS;
     if (count < 3) { printf("[LinuxStub:amdaemon_api] Backup_MaxRecordCount_get() -> %lld\n", (long long)res); fflush(stdout); count++; }
     return res;
 }
 
 int64_t Backup_executeSave(void) {
-    static int count = 0;
-    int64_t res = 0;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] Backup_executeSave() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+    flush_dirty_backup_records();
+    return 1;
 }
 
 int64_t Backup_getRecordCount(void) {
-    static int count = 0;
-    int64_t res = 0;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] Backup_getRecordCount() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+    return g_backup_count;
 }
 
-int64_t Backup_getRecordStatus(void) {
-    static int count = 0;
-    int64_t res = (int64_t)dummy_struct;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] Backup_getRecordStatus() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+int64_t Backup_getRecordStatus(int32_t index) {
+    if (index < 0 || index >= g_backup_count) return -1; /* BackupRecordStatus.InvalidCall */
+    return g_backup_status[index];
 }
 
 int64_t Backup_isAsync(void) {
-    static int count = 0;
-    int64_t res = 0;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] Backup_isAsync() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+    return g_backup_is_async ? 1 : 0;
 }
 
 int64_t Backup_isBusy(void) {
-    static int count = 0;
-    int64_t res = 0;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] Backup_isBusy() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+    return g_backup_setup_busy ? 1 : 0;
 }
 
 int64_t Backup_isSetupSucceeded(void) {
-    static int count = 0;
-    int64_t res = 0;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] Backup_isSetupSucceeded() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+    return g_backup_setup_succeeded ? 1 : 0;
 }
 
 int64_t Backup_saveAllRecords(void) {
-    static int count = 0;
-    int64_t res = 0;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] Backup_saveAllRecords() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+    if (g_backup_count <= 0) return 0;
+    for (int32_t i = 0; i < g_backup_count; i++) {
+        g_backup_dirty[i] = 1;
+    }
+    return (int64_t)&g_backup_req_done;
 }
 
-int64_t Backup_saveRecord(void) {
-    static int count = 0;
-    int64_t res = 0;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] Backup_saveRecord() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+int64_t Backup_saveRecord(int32_t index) {
+    if (index < 0 || index >= g_backup_count) return 0;
+    g_backup_dirty[index] = 1;
+    return (int64_t)&g_backup_req_done;
 }
 
-int64_t Backup_setAsync(void) {
-    static int count = 0;
-    int64_t res = 0;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] Backup_setAsync() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+int64_t Backup_setAsync(int32_t is_async) {
+    g_backup_is_async = is_async ? 1 : 0;
+    return 0;
 }
 
-int64_t Backup_setupRecords(void) {
-    static int count = 0;
-    int64_t res = 0;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] Backup_setupRecords() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+int64_t Backup_setupRecords(const amd_backup_record_t *recs, int32_t count, const void *game_id_u16) {
+    init_net_system_once();
+    if (!recs || count <= 0) return 0;
+    if (count > AMD_MAX_BACKUP_RECORDS) count = AMD_MAX_BACKUP_RECORDS;
+
+    char gid[32] = "";
+    if (game_id_u16) amd_id_to_ascii(game_id_u16, gid, sizeof(gid));
+    g_backup_dir_path[0] = '\0';
+    ensure_backup_dir(gid[0] ? gid : g_game_id_str);
+
+    g_backup_count = count;
+    for (int32_t i = 0; i < count; i++) {
+        g_backup_recs[i] = recs[i];
+        g_backup_dirty[i] = 0;
+        g_backup_status[i] = 0; /* BackupRecordStatus.Valid */
+        if (!recs[i].address || recs[i].size == 0) continue;
+
+        char path[PATH_MAX + 32];
+        snprintf(path, sizeof(path), "%s/record_%d.bin", g_backup_dir_path, i);
+        int loaded = 0;
+        struct stat st;
+        if (stat(path, &st) == 0 && (size_t)st.st_size == recs[i].size) {
+            FILE *f = fopen(path, "rb");
+            if (f) {
+                if (fread(recs[i].address, 1, recs[i].size, f) == recs[i].size) {
+                    loaded = 1;
+                }
+                fclose(f);
+            }
+        }
+        if (!loaded) {
+            /*
+             * Record 1 is Manager.BackupGameSettingRecord:
+             *   offset 0: int32/bool isStandardSettingMachine (vanilla Clear() defaults to 0!)
+             *   offset 4: int32      machineGroupID           (vanilla Clear() defaults to 0 = ON!)
+             * On first boot when no backup file exists yet, initialize Server/single-cabinet
+             * setups (dipsw1=1) as Standard Setting Machine (1) so startup does not hang waiting
+             * for another cabinet; Slave cabinets (dipsw1=0) stay Follower (0).
+             */
+            if (i == 1 && recs[i].size >= 8 && g_dipsw1 != 0) {
+                *(int32_t *)recs[i].address = 1;
+            }
+            write_backup_record_file(i);
+            stub_log("[LinuxStub:amdaemon_api] Initialized Backup record[%d] (%zu bytes) -> %s\n",
+                     i, recs[i].size, path);
+        } else {
+            stub_log("[LinuxStub:amdaemon_api] Loaded Backup record[%d] (%zu bytes) <- %s\n",
+                     i, recs[i].size, path);
+        }
+    }
+
+    g_backup_setup_succeeded = 1;
+    g_backup_setup_busy = 1;
+    return (int64_t)&g_backup_req_done;
 }
 
 int64_t BoardIO_DipSwitchCount_get(void) {
@@ -2625,18 +2981,17 @@ int64_t BoardIO_PushSwitchCount_get(void) {
 }
 
 int64_t BoardIO_getCurrentLedStateBits(void) {
-    static int count = 0;
-    int64_t res = (int64_t)dummy_struct;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] BoardIO_getCurrentLedStateBits() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+    return 0;
 }
 
 int64_t BoardIO_getDipSwitchAppValue(void) {
-    return 1;
+    init_net_system_once();
+    return g_dipsw1 ? 1 : 0;
 }
 
 int64_t BoardIO_getDipSwitchBits(void) {
-    return 1;
+    init_net_system_once();
+    return g_dipsw1 ? 1 : 0;
 }
 
 int64_t BoardIO_getPushSwitchBits(void) {
@@ -2648,7 +3003,8 @@ int64_t BoardIO_isCurrentLedStateOn(void) {
 }
 
 int64_t BoardIO_isDipSwitchOn(int64_t index) {
-    return (index == 0) ? 1 : 0;
+    init_net_system_once();
+    return (index == 0) ? (g_dipsw1 ? 1 : 0) : 0;
 }
 
 int64_t BoardIO_isPushSwitchOn(void) {
@@ -2873,6 +3229,8 @@ int64_t Core_execute(void) {
     int64_t res = 0;
     init_coin_system_once();
     init_net_system_once();
+    flush_dirty_backup_records();
+    if (g_backup_setup_busy) g_backup_setup_busy = 0;
     poll_system_keys();
     if (count < 3) { printf("[LinuxStub:amdaemon_api] Core_execute() -> %lld\n", (long long)res); fflush(stdout); count++; }
     return res;
@@ -4225,7 +4583,8 @@ int64_t LanInstall_isAvailable(void) {
 }
 
 int64_t LanInstall_isClient(void) {
-    return 0;
+    init_net_system_once();
+    return g_dipsw1 ? 0 : 1;
 }
 
 int64_t LanInstall_isExitNeeded(void) {
@@ -4233,7 +4592,8 @@ int64_t LanInstall_isExitNeeded(void) {
 }
 
 int64_t LanInstall_isServer(void) {
-    return 1;
+    init_net_system_once();
+    return g_dipsw1 ? 1 : 0;
 }
 
 int64_t MaxLanguageNameLength_get(void) {
@@ -4428,6 +4788,7 @@ int64_t NetworkProperty_getAddress(void) {
 
 int64_t NetworkProperty_getGateway(void) {
     static int count = 0;
+    init_real_ip();
     int64_t res = (int64_t)u16_gw;
     if (count < 3) { printf("[LinuxStub:amdaemon_api] NetworkProperty_getGateway() -> %lld\n", (long long)res); fflush(stdout); count++; }
     return res;
@@ -4605,8 +4966,9 @@ int64_t Network_getLinkupSpeed(void) {
 
 int64_t Network_getLocationAddress(void) {
     static int count = 0;
-    int64_t res = (int64_t)dummy_struct;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] Network_getLocationAddress() -> %lld\n", (long long)res); fflush(stdout); count++; }
+    init_real_ip();
+    int64_t res = (int64_t)u16_location_addr;
+    if (count < 3) { printf("[LinuxStub:amdaemon_api] Network_getLocationAddress() -> %s\n", g_location_addr_str); fflush(stdout); count++; }
     return res;
 }
 
@@ -4669,6 +5031,48 @@ int64_t Network_startTest(void) {
     return res;
 }
 
+static int64_t AppImage_getCreationTime_impl(void) {
+    return 0;
+}
+
+static int64_t AppImage_getOptionCount_impl(void) {
+    init_option_images_once();
+    return g_option_count;
+}
+
+static int64_t AppImage_getOptionInfo_impl(int32_t index) {
+    init_option_images_once();
+    if (index >= 0 && index < g_option_count) {
+        return (int64_t)&g_option_infos[index];
+    }
+    return (int64_t)dummy_struct;
+}
+
+static int64_t AppImage_findOptionInfo_impl(const void *name_u16) {
+    init_option_images_once();
+    char name[16];
+    amd_id_to_ascii(name_u16, name, sizeof(name));
+    for (int32_t i = 0; i < g_option_count; i++) {
+        if (strcasecmp(g_option_infos[i].name_ascii, name) == 0) {
+            return (int64_t)&g_option_infos[i];
+        }
+    }
+    return 0;
+}
+
+static int64_t AppImage_existsOption_impl(const void *name_u16) {
+    return AppImage_findOptionInfo_impl(name_u16) != 0 ? 1 : 0;
+}
+
+static int64_t AppImage_makeOptionMountPath_impl(const void *name_u16) {
+    char name[64];
+    amd_id_to_ascii(name_u16, name, sizeof(name));
+    char buf[128];
+    snprintf(buf, sizeof(buf), "option/%s", name);
+    utf8_to_u16(buf, u16_make_opt_path, 256);
+    return (int64_t)u16_make_opt_path;
+}
+
 int64_t OptionImageInfo_NameLength_get(void) {
     static int count = 0;
     int64_t res = 4;
@@ -4676,18 +5080,22 @@ int64_t OptionImageInfo_NameLength_get(void) {
     return res;
 }
 
-int64_t OptionImageInfo_creationTime_get(void) {
-    static int count = 0;
-    int64_t res = (int64_t)dummy_struct;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] OptionImageInfo_creationTime_get() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+int64_t OptionImageInfo_creationTime_get(void *ptr) {
+    init_option_images_once();
+    const amd_option_info_t *info = (const amd_option_info_t *)ptr;
+    if (info >= &g_option_infos[0] && info < &g_option_infos[g_option_count]) {
+        return (int64_t)info->ctime_sec;
+    }
+    return 0;
 }
 
-int64_t OptionImageInfo_name_get(void) {
-    static int count = 0;
-    int64_t res = (int64_t)dummy_struct;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] OptionImageInfo_name_get() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+int64_t OptionImageInfo_name_get(void *ptr) {
+    init_option_images_once();
+    const amd_option_info_t *info = (const amd_option_info_t *)ptr;
+    if (info >= &g_option_infos[0] && info < &g_option_infos[g_option_count]) {
+        return (int64_t)info->name_u16;
+    }
+    return (int64_t)u16_empty;
 }
 
 int64_t OutputId_MaxLength_get(void) {
@@ -4753,21 +5161,24 @@ int64_t Output_getSystem(void) {
     return res;
 }
 
-int64_t RequestState_isDone(void) {
+int64_t RequestState_isDone(void *ptr) {
+    if (ptr == (void *)&g_backup_req_done) return 1;
     static int count = 0;
     int64_t res = 0;
     if (count < 3) { printf("[LinuxStub:amdaemon_api] RequestState_isDone() -> %lld\n", (long long)res); fflush(stdout); count++; }
     return res;
 }
 
-int64_t RequestState_isSent(void) {
+int64_t RequestState_isSent(void *ptr) {
+    if (ptr == (void *)&g_backup_req_done) return 1;
     static int count = 0;
     int64_t res = 0;
     if (count < 3) { printf("[LinuxStub:amdaemon_api] RequestState_isSent() -> %lld\n", (long long)res); fflush(stdout); count++; }
     return res;
 }
 
-int64_t RequestState_isSucceeded(void) {
+int64_t RequestState_isSucceeded(void *ptr) {
+    if (ptr == (void *)&g_backup_req_done) return 1;
     static int count = 0;
     int64_t res = 0;
     if (count < 3) { printf("[LinuxStub:amdaemon_api] RequestState_isSucceeded() -> %lld\n", (long long)res); fflush(stdout); count++; }
@@ -5103,10 +5514,8 @@ int64_t SwitchOutput_set(void) {
 }
 
 int64_t System_getAppRootPath(void) {
-    static int count = 0;
-    int64_t res = (int64_t)dummy_struct;
-    if (count < 3) { printf("[LinuxStub:amdaemon_api] System_getAppRootPath() -> %lld\n", (long long)res); fflush(stdout); count++; }
-    return res;
+    init_option_images_once();
+    return (int64_t)u16_app_root_path;
 }
 
 int64_t System_getBoardId(void) {

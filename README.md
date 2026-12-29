@@ -192,12 +192,14 @@ Hid2P=
 - 串口字段留空表示不映射对应 COM 口；如果你的触摸与灯板分别使用了不同芯片或反接，只需互换 `Touch1P` 与 `Led1P` 的设备路径即可。
 - `Hid1P`/`Hid2P` 留空或填 `auto` 会自动探测，填 `none` 可禁用内置 HID 轮询。
 
-### 3. 联网配置：`<GAME_DIR>/net_config.ini`
+### 3. 联网与店内联机配置：`<GAME_DIR>/net_config.ini`
 
 主要配置项：
 - `server`：ALL.Net 服务器地址、IP:端口或完整 URL
 - `protocol`：`auto` / `lite` / `poweron`
 - `keychip_id` / `board_id`：替换为你的有效机台号 / 加密狗 ID（支持 `A63E-01EXXXXXXXX` 16 位格式或 11 位短格式）
+- `dipsw1`：机台主从身份（对应 `segatools` 的 `[gpio] dipsw1`；`1` = Server 主机，默认；`0` = Client 从机，店内多机联机时从机请设为 `0`，并在游戏测试菜单中将两台机器设为同一编组如 `A`、主机设为基准机/从机设为附属机，同时放行局域网 UDP/TCP `50100~50103` 端口）
+- `subnet` / `lan_ip` / `subnet_mask`：局域网网段与网卡 IP 选择（默认 `auto` 会自动跳过 `tun`/`docker`/`virbr` 等虚拟网卡选择真实局域网网卡，离线无网卡时自动回退虚拟局域网环境；也可手动指定网段如 `192.168.1.0`、网卡名或具体 IP）
 - `game_id` / `title_ver` / `region_code` / `ssl_verify` / `timeout_sec`
 
 ### 4. 投币与机台系统按键配置：`<GAME_DIR>/coin_config.ini`
@@ -209,6 +211,7 @@ Hid2P=
 - `service_key`：机台 `SERVICE` 服务键（默认 `0`；测试菜单内用于确认选项，正常游戏画面下按一次增加 1 个服务点数 Service Credit）
 - 按键字段支持 `0-9`、`A-Z`、`F1-F15`、`Insert`、`Delete`、`Home`、`End`、`PageUp`、`PageDown`、`Space`、`Return`、`Tab`、`Escape`、`ScrollLock`、`Pause`、`Keypad0-9`、`segatools` 风格的 `0x..` 虚拟键码，或填 `None` 禁用
 - `free_play`：`true` / `false`
+- **游戏测试菜单设置与追加包目录**：机台测试菜单内的各项设置（如机台间通讯、标准设定机/从属机、待机音量、大会模式、触摸灵敏度、营业统计等）由 `libamdaemon_api.so` 自动持久化保存在 `<GAME_DIR>/appdata/<GAME_ID>/record_*.bin` 中（首次无存档且 `dipsw1 = 1` 时默认初始化为标准设定机，单机启动不会卡自检）；追加更新包直接放入 `<GAME_DIR>/option/Axxx` 目录即可自动挂载识别（若追加包含新增 `.ab` 资源包，请对游戏目录重新执行一次 `patch_game.py` 转译新增着色器）。
 
 ### 5. 音频输出路由配置：`<GAME_DIR>/audio_config.ini`
 

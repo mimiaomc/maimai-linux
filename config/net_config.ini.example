@@ -27,6 +27,19 @@ title_ver = 1.60
 # 区域代码: 1 = Japan, 2 = China, 3 = Export
 region_code = 2
 
+# 主板拨码开关 1：机台身份（对应 segatools 的 [gpio] dipsw1）
+#   1 = Server（主机 / 配信服务器，单机或店内联机主机请设为 1）
+#   0 = Client（从机 / 客户端，店内多机联机时的从机请设为 0）
+dipsw1 = 1
+
+# 局域网网段与网卡 IP 选择（用于店内联机、待机画面同步、基准机设置同步）
+#   subnet      = auto（自动识别）或指定网段（如 192.168.1.0 或 192.168.1.0/24，自动匹配该网段网卡；无匹配网卡时模拟虚拟局域网环境）
+#   lan_ip      = auto（自动优先选择物理局域网网卡，跳过 tun/docker/virbr 等虚拟网卡）、网卡名（如 enp3s0）或具体 IP（如 192.168.1.102）
+#   subnet_mask = auto（使用网卡实际子网掩码）或手动指定（如 255.255.255.0）
+subnet = auto
+lan_ip = auto
+subnet_mask = auto
+
 # 是否校验 HTTPS 服务器证书 (true / false；部分私服或自签名证书需设为 false)
 ssl_verify = false
 
